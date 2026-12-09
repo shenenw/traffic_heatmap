@@ -1,24 +1,24 @@
 # File: bus-api.py
-# Date: June 10, 2026
-# Name: pkd
-# Description: Fetches GTFS-RT bus positions, filters stopped/errant data, 
-#              and generates an interactive HTML traffic intensity heatmap.
+# Description: Fetches GTFS-RT bus positions, filters stopped/errant data,
+#              and maintains a rolling 24-hour JSON history for the traffic heatmap.
 
+import json
 import os
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 import requests
-import folium
-from folium.plugins import HeatMap
 from google.transit import gtfs_realtime_pb2
 
+HISTORY_FILE = "public/history.json"
+MAX_HOURS = 24  # Number of hourly snapshots to keep
+
+
 def fetch_live_bus_positions():
-    # Edmonton's official GTFS-Realtime endpoint (No API key required)
     url = "http://gtfs.edmonton.ca/TMGTFSRealTimeWebService/Vehicle/VehiclePositions.pb"
-    
     try:
         response = requests.get(url, timeout=15)
         response.raise_for_status()
-        
-        # Parse the binary Protocol Buffer data into a readable feed
+
         feed = gtfs_realtime_pb2.FeedMessage()
         feed.ParseFromString(response.content)
         return feed.entity
@@ -26,63 +26,94 @@ def fetch_live_bus_positions():
         print(f"GTFS API Fetch Error: {e}")
         return None
 
-def process_and_map(entities):
-    if not entities:
-        print("No telemetry data retrieved.")
-        return
 
-    heatmap_points = []
-    
+def build_snapshot(entities):
+    vehicles = []
+
     for entity in entities:
-        # Ensure the data point is a vehicle and has GPS coordinates
-        if not entity.HasField('vehicle') or not entity.vehicle.HasField('position'):
+        if not entity.HasField("vehicle") or not entity.vehicle.HasField("position"):
             continue
-            
-        pos = entity.vehicle.position
-        
-        # GTFS-RT speed is natively in meters per second. Convert to km/h.
-        speed_ms = pos.speed if pos.HasField('speed') else 0
-        speed_kmh = speed_ms * 3.6
-        
-        lat = pos.latitude
-        lon = pos.longitude
-        
-        # --- TELEMETRY FILTERS ---
-        # 1. GPS Bounce / Anomaly Filter (Ignore impossible speeds)
-        if speed_kmh > 110:
-            continue
-            
-        # 2. Bus Stop / Dwell Filter (Ignore values under 7 km/h)
-        if speed_kmh < 7.0:
-            continue
-            
-        # 3. Congestion Weight Calculation
-        if speed_kmh < 20:
-            intensity = 1.0  # Slow crawling traffic bottleneck
-        elif speed_kmh < 40:
-            intensity = 0.6  # Delayed movement
-        else:
-            intensity = 0.2  # Nominal velocity profile
-            
-        heatmap_points.append([lat, lon, intensity])
 
-    # Center map coordinates over Edmonton using OpenStreetMap (no API key required)
-    edmonton_map = folium.Map(location=[53.5461, -113.4938], zoom_start=11, tiles="OpenStreetMap")
-    
-    if heatmap_points:
-        HeatMap(
-            data=heatmap_points,
-            radius=15,
-            max_zoom=13,
-            blur=10,
-            gradient={0.2: 'blue', 0.4: 'lime', 0.6: 'orange', 1.0: 'red'}
-        ).add_to(edmonton_map)
-    
-    # Ensure public/ exists and save output inside it for Cloudflare Workers
+        pos = entity.vehicle.position
+        speed_ms = pos.speed if pos.HasField("speed") else 0.0
+        speed_kmh = speed_ms * 3.6
+
+        # --- TELEMETRY FILTERS ---
+        if speed_kmh > 110 or speed_kmh < 7.0:
+            continue
+
+        if speed_kmh < 20:
+            intensity = 1.0   # Heavy congestion
+        elif speed_kmh < 40:
+            intensity = 0.6   # Moderate delay
+        else:
+            intensity = 0.2   # Free-flowing
+
+        route_id = (
+            entity.vehicle.trip.route_id
+            if entity.vehicle.HasField("trip") and entity.vehicle.trip.route_id
+            else "N/A"
+        )
+        bus_id = (
+            entity.vehicle.vehicle.label or entity.vehicle.vehicle.id
+            if entity.vehicle.HasField("vehicle")
+            else "Unknown"
+        )
+
+        # Compact keys to keep history.json small:
+        # [lat, lon, intensity, speed_kmh, route_id, bus_id]
+        vehicles.append([
+            round(pos.latitude, 5),
+            round(pos.longitude, 5),
+            intensity,
+            round(speed_kmh, 1),
+            route_id,
+            bus_id,
+        ])
+
+    now_utc = datetime.now(timezone.utc)
+    now_edm = now_utc.astimezone(ZoneInfo("America/Edmonton"))
+
+    return {
+        "hour_key": now_edm.strftime("%Y-%m-%d %H:00"),
+        "label": now_edm.strftime("%b %d, %I:%M %p %Z"),
+        "timestamp": now_utc.isoformat(),
+        "vehicles": vehicles,
+    }
+
+
+def save_history(snapshot):
     os.makedirs("public", exist_ok=True)
-    edmonton_map.save("public/index.html")
-    print(f"Success: Mapped {len(heatmap_points)} actively rolling vehicles to public/index.html.")
+    history = []
+
+    if os.path.exists(HISTORY_FILE):
+        try:
+            with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+                history = json.load(f)
+        except (json.JSONDecodeError, OSError):
+            history = []
+
+    # Replace snapshot if the same hour already exists; otherwise append
+    history = [h for h in history if h.get("hour_key") != snapshot["hour_key"]]
+    history.append(snapshot)
+
+    # Sort chronologically and keep only the latest MAX_HOURS entries
+    history.sort(key=lambda x: x["timestamp"])
+    history = history[-MAX_HOURS:]
+
+    with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+        json.dump(history, f, separators=(",", ":"))
+
+    print(
+        f"Success: Saved {len(snapshot['vehicles'])} buses for {snapshot['label']} "
+        f"({len(history)} hours in history)."
+    )
+
 
 if __name__ == "__main__":
     raw_positions = fetch_live_bus_positions()
-    process_and_map(raw_positions)
+    if raw_positions:
+        snap = build_snapshot(raw_positions)
+        save_history(snap)
+    else:
+        print("No telemetry data retrieved.")
