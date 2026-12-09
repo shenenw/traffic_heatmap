@@ -4,6 +4,7 @@
 # Description: Fetches GTFS-RT bus positions, filters stopped/errant data, 
 #              and generates an interactive HTML traffic intensity heatmap.
 
+import os
 import requests
 import folium
 from folium.plugins import HeatMap
@@ -65,8 +66,8 @@ def process_and_map(entities):
             
         heatmap_points.append([lat, lon, intensity])
 
-    # Center map coordinates over Edmonton
-    edmonton_map = folium.Map(location=[53.5461, -113.4938], zoom_start=11, tiles="cartodbpositron")
+    # Center map coordinates over Edmonton using OpenStreetMap (no API key required)
+    edmonton_map = folium.Map(location=[53.5461, -113.4938], zoom_start=11, tiles="OpenStreetMap")
     
     if heatmap_points:
         HeatMap(
@@ -77,9 +78,10 @@ def process_and_map(entities):
             gradient={0.2: 'blue', 0.4: 'lime', 0.6: 'orange', 1.0: 'red'}
         ).add_to(edmonton_map)
     
-    # Save output directly to index.html
-    edmonton_map.save("index.html")
-    print(f"Success: Mapped {len(heatmap_points)} actively rolling vehicles to index.html.")
+    # Ensure public/ exists and save output inside it for Cloudflare Workers
+    os.makedirs("public", exist_ok=True)
+    edmonton_map.save("public/index.html")
+    print(f"Success: Mapped {len(heatmap_points)} actively rolling vehicles to public/index.html.")
 
 if __name__ == "__main__":
     raw_positions = fetch_live_bus_positions()
