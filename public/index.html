@@ -13,7 +13,7 @@
 
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css" />
   <script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
-  <script src="https://unpkg.com/leaflet.heat@0.2.0/dist/leaflet-heat.js"></script>
+  <script src="https://cdn.jsdelivr.net/gh/python-visualization/folium@main/folium/templates/leaflet_heat.min.js"></script>
 
   <style>
     * { box-sizing: border-box; }
@@ -203,4 +203,149 @@
       minOpacity: 0.45,
       maxZoom: 13,
       radius: 15,
-      blur:
+      blur: 10,
+      gradient: { 0.2: "blue", 0.4: "lime", 0.6: "orange", 1.0: "red" }
+    }).addTo(map);
+
+    const busLayer = L.layerGroup().addTo(map);
+
+    let historyData = [];
+    let currentIndex = 0;
+    let playTimer = null;
+
+    const slider = document.getElementById("timeSlider");
+    const playBtn = document.getElementById("playBtn");
+    const timeLabel = document.getElementById("timeLabel");
+    const statsLabel = document.getElementById("statsLabel");
+    const zoomHint = document.getElementById("zoomHint");
+
+    function speedColor(speed) {
+      if (speed < 20) return "#dc2626";  // Red
+      if (speed < 40) return "#f97316";  // Orange
+      return "#2563eb";                  // Blue
+    }
+
+    function speedStatus(speed) {
+      if (speed < 20) return "Heavy congestion";
+      if (speed < 40) return "Moderate delay";
+      return "Free-flowing";
+    }
+
+    function renderBusMarkers(vehicles) {
+      busLayer.clearLayers();
+      const zoom = map.getZoom();
+
+      if (zoom < BUS_ZOOM_THRESHOLD) {
+        zoomHint.textContent = "Zoom in (level 14+) to inspect individual buses & speeds.";
+        return;
+      }
+
+      zoomHint.textContent = "Showing individual buses. Click any dot for details.";
+      const showPermanentLabels = zoom >= LABEL_ZOOM_THRESHOLD;
+
+      vehicles.forEach(([lat, lon, _intensity, speed, route, busId]) => {
+        const marker = L.circleMarker([lat, lon], {
+          radius: zoom >= 15 ? 7 : 5,
+          fillColor: speedColor(speed),
+          color: "#ffffff",
+          weight: 1.5,
+          opacity: 1,
+          fillOpacity: 0.92
+        });
+
+        if (showPermanentLabels) {
+          marker.bindTooltip(`${Math.round(speed)} km/h`, {
+            permanent: true,
+            direction: "top",
+            offset: [0, -6],
+            className: "speed-label"
+          });
+        } else {
+          marker.bindTooltip(`Route ${route} • ${speed} km/h`, {
+            direction: "top",
+            offset: [0, -4]
+          });
+        }
+
+        marker.bindPopup(
+          `<strong>Route ${route}</strong> (Bus #${busId})<br>` +
+          `Speed: <strong>${speed} km/h</strong><br>` +
+          `Status: ${speedStatus(speed)}`
+        );
+
+        marker.addTo(busLayer);
+      });
+    }
+
+    function renderFrame(index) {
+      if (!historyData.length) return;
+      currentIndex = index;
+      const snap = historyData[index];
+      const vehicles = snap.vehicles || [];
+
+      // Update heatmap layer: [lat, lon, intensity]
+      const heatPoints = vehicles.map(v => [v[0], v[1], v[2]]);
+      heatLayer.setLatLngs(heatPoints);
+
+      // Update timeline UI
+      timeLabel.textContent = snap.label || snap.hour_key;
+      const avgSpeed = vehicles.length
+        ? (vehicles.reduce((sum, v) => sum + v[3], 0) / vehicles.length).toFixed(1)
+        : "0.0";
+      statsLabel.textContent = `${vehicles.length} buses • avg ${avgSpeed} km/h`;
+
+      // Update individual bus markers if zoomed in
+      renderBusMarkers(vehicles);
+    }
+
+    slider.addEventListener("input", (e) => {
+      renderFrame(Number(e.target.value));
+    });
+
+    playBtn.addEventListener("click", () => {
+      if (playTimer) {
+        clearInterval(playTimer);
+        playTimer = null;
+        playBtn.textContent = "Play";
+        return;
+      }
+      if (historyData.length <= 1) return;
+
+      playBtn.textContent = "Pause";
+      playTimer = setInterval(() => {
+        const next = (currentIndex + 1) % historyData.length;
+        slider.value = next;
+        renderFrame(next);
+      }, 1200);
+    });
+
+    map.on("zoomend", () => {
+      if (historyData.length) {
+        renderBusMarkers(historyData[currentIndex].vehicles || []);
+      }
+    });
+
+    // Load rolling hourly history (cache-busted so Cloudflare serves fresh data)
+    fetch(`history.json?t=${Date.now()}`)
+      .then(res => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
+      })
+      .then(data => {
+        if (!Array.isArray(data) || !data.length) {
+          timeLabel.textContent = "No historical data yet";
+          return;
+        }
+        historyData = data;
+        slider.max = historyData.length - 1;
+        slider.value = historyData.length - 1; // Default to latest hour
+        slider.disabled = historyData.length <= 1;
+        renderFrame(historyData.length - 1);
+      })
+      .catch(err => {
+        console.error("Failed to load history.json:", err);
+        timeLabel.textContent = "Failed to load traffic data";
+      });
+  </script>
+</body>
+</html>
