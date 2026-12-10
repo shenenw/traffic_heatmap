@@ -401,14 +401,18 @@
       }
     });
 
-    function updateFullscreenUI() {
-      const isFs = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
-      fullscreenBtn.textContent = isFs ? "✕ Exit" : "⛶ Fullscreen";
-      setTimeout(() => map.invalidateSize(), 150);
-    }
+    // Southwest & Northeast corners of the Edmonton metro heatmap area
+    const EDMONTON_BOUNDS = [
+      [53.40, -113.71],
+      [53.66, -113.30]
+    ];
 
-    document.addEventListener("fullscreenchange", updateFullscreenUI);
-    document.addEventListener("webkitfullscreenchange", updateFullscreenUI);
+    fullscreenBtn.addEventListener("click", () => {
+      map.fitBounds(EDMONTON_BOUNDS, {
+        padding: [20, 20],
+        animate: true
+      });
+    });
 
     fetch(`history.json?t=${Date.now()}`)
       .then(res => {
