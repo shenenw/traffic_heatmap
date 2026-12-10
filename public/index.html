@@ -4,7 +4,7 @@
   Date: December 9, 2026
   Name: pkd
   Description: Interactive Edmonton live & historical bus traffic congestion heatmap
-               with title banner, fullscreen toggle, area-normalized speeds, and GTFS-RT schedule delays.
+               with title banner, Full View reset button, area-normalized speeds, and GTFS-RT schedule delays.
 -->
 <html lang="en">
 <head>
@@ -65,7 +65,7 @@
       color: #4b5563;
     }
 
-    /* Fullscreen Toggle Button (top-right) */
+    /* Full View Button (top-right) */
     .fullscreen-btn {
       top: 12px;
       right: 12px;
@@ -192,9 +192,9 @@
 <body>
   <div id="map"></div>
 
-  <!-- Fullscreen Toggle Button -->
-  <button id="fullscreenBtn" class="panel fullscreen-btn" type="button" title="Zoom Full view">
-    ⛶ Fullscreen
+  <!-- Full View / Fit Map Button -->
+  <button id="fullscreenBtn" class="panel fullscreen-btn" type="button" title="Zoom to fit Edmonton">
+    ⛶ Full View
   </button>
 
   <!-- Map Title Banner -->
@@ -243,6 +243,12 @@
   <script>
     const BUS_ZOOM_THRESHOLD = 14;
     const LABEL_ZOOM_THRESHOLD = 15;
+
+    // Southwest & Northeast corners of the Edmonton metro heatmap area
+    const EDMONTON_BOUNDS = [
+      [53.40, -113.71],
+      [53.66, -113.30]
+    ];
 
     const map = L.map("map", {
       center: [53.5461, -113.4938],
@@ -389,13 +395,6 @@
         renderBusMarkers(historyData[currentIndex].vehicles || []);
       }
     });
-
-
-    // Southwest & Northeast corners of the Edmonton metro heatmap area
-    const EDMONTON_BOUNDS = [
-      [53.40, -113.71],
-      [53.66, -113.30]
-    ];
 
     fullscreenBtn.addEventListener("click", () => {
       map.fitBounds(EDMONTON_BOUNDS, {
