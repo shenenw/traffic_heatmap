@@ -377,3 +377,59 @@
       if (historyData.length <= 1) return;
 
       playBtn.textContent = "Pause";
+      playTimer = setInterval(() => {
+        const next = (currentIndex + 1) % historyData.length;
+        slider.value = next;
+        renderFrame(next);
+      }, 1200);
+    });
+
+    map.on("zoomend", () => {
+      if (historyData.length) {
+        renderBusMarkers(historyData[currentIndex].vehicles || []);
+      }
+    });
+
+    fullscreenBtn.addEventListener("click", () => {
+      const el = document.documentElement;
+      if (!document.fullscreenElement && !document.webkitFullscreenElement) {
+        if (el.requestFullscreen) el.requestFullscreen();
+        else if (el.webkitRequestFullscreen) el.webkitRequestFullscreen();
+      } else {
+        if (document.exitFullscreen) document.exitFullscreen();
+        else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+      }
+    });
+
+    function updateFullscreenUI() {
+      const isFs = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+      fullscreenBtn.textContent = isFs ? "✕ Exit" : "⛶ Fullscreen";
+      setTimeout(() => map.invalidateSize(), 150);
+    }
+
+    document.addEventListener("fullscreenchange", updateFullscreenUI);
+    document.addEventListener("webkitfullscreenchange", updateFullscreenUI);
+
+    fetch(`history.json?t=${Date.now()}`)
+      .then(res => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
+      })
+      .then(data => {
+        if (!Array.isArray(data) || !data.length) {
+          timeLabel.textContent = "No historical data yet";
+          return;
+        }
+        historyData = data;
+        slider.max = historyData.length - 1;
+        slider.value = historyData.length - 1;
+        slider.disabled = historyData.length <= 1;
+        renderFrame(historyData.length - 1);
+      })
+      .catch(err => {
+        console.error("Failed to load history.json:", err);
+        timeLabel.textContent = "Failed to load traffic data";
+      });
+  </script>
+</body>
+</html>
