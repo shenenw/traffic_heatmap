@@ -3,7 +3,8 @@
   File: public/index.html
   Date: December 9, 2026
   Name: pkd
-  Description: Interactive Edmonton live & historical bus traffic heatmap.
+  Description: Interactive Edmonton live & historical bus traffic congestion heatmap
+               using area-normalized speeds and GTFS-RT schedule delays.
 -->
 <html lang="en">
 <head>
@@ -46,7 +47,7 @@
     .legend {
       bottom: 24px;
       right: 12px;
-      min-width: 195px;
+      min-width: 225px;
     }
     .legend h4 {
       margin: 0 0 8px 0;
@@ -63,6 +64,7 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 10px;
       margin: 4px 0;
       font-size: 12px;
     }
@@ -86,7 +88,7 @@
     .timeline {
       bottom: 24px;
       left: 12px;
-      width: 310px;
+      width: 320px;
       max-width: calc(100vw - 24px);
     }
     .timeline-header {
@@ -138,7 +140,6 @@
     }
     .speed-label::before { display: none; }
 
-    /* Mobile layout adjustment */
     @media (max-width: 640px) {
       .timeline { bottom: 12px; left: 10px; width: calc(100vw - 20px); }
       .legend { top: 10px; right: 10px; bottom: auto; }
@@ -162,23 +163,23 @@
 
   <!-- Color Legend -->
   <div class="panel legend">
-    <h4>Traffic Speed (Bus Telemetry)</h4>
+    <h4>Traffic Congestion (vs. Normal)</h4>
     <div class="gradient-bar"></div>
     <div class="legend-row">
       <span><span class="swatch" style="background:red;"></span>Heavy Congestion</span>
-      <strong>&lt; 20 km/h</strong>
+      <strong>&lt; 50% normal / late</strong>
     </div>
     <div class="legend-row">
-      <span><span class="swatch" style="background:orange;"></span>Delayed / Slow</span>
-      <strong>20–40 km/h</strong>
+      <span><span class="swatch" style="background:orange;"></span>Slow / Delayed</span>
+      <strong>50–75% normal</strong>
     </div>
     <div class="legend-row">
-      <span><span class="swatch" style="background:lime;"></span>Moderate Cluster</span>
-      <strong>~35–45 km/h</strong>
+      <span><span class="swatch" style="background:lime;"></span>Moderate Density</span>
+      <strong>Clustered flow</strong>
     </div>
     <div class="legend-row">
-      <span><span class="swatch" style="background:blue;"></span>Free-Flowing</span>
-      <strong>40+ km/h</strong>
+      <span><span class="swatch" style="background:blue;"></span>Normal Flow</span>
+      <strong>75%+ / on time</strong>
     </div>
     <div class="legend-note" id="zoomHint">
       Zoom in (level 14+) to inspect individual buses &amp; speeds.
@@ -219,16 +220,24 @@
     const statsLabel = document.getElementById("statsLabel");
     const zoomHint = document.getElementById("zoomHint");
 
-    function speedColor(speed) {
-      if (speed < 20) return "#dc2626";  // Red
-      if (speed < 40) return "#f97316";  // Orange
-      return "#2563eb";                  // Blue
+    function congestionColor(intensity) {
+      if (intensity >= 0.9) return "#dc2626";  // Red
+      if (intensity >= 0.5) return "#f97316";  // Orange
+      return "#2563eb";                        // Blue
     }
 
-    function speedStatus(speed) {
-      if (speed < 20) return "Heavy congestion";
-      if (speed < 40) return "Moderate delay";
-      return "Free-flowing";
+    function congestionStatus(intensity) {
+      if (intensity >= 0.9) return "Heavy congestion";
+      if (intensity >= 0.5) return "Slow / delayed";
+      return "Normal flow";
+    }
+
+    function formatDelay(delaySec) {
+      if (delaySec === null || delaySec === undefined) return "N/A";
+      const mins = Math.round(delaySec / 60);
+      if (Math.abs(mins) < 1) return "On time";
+      if (mins > 0) return `${mins} min late`;
+      return `${Math.abs(mins)} min early`;
     }
 
     function renderBusMarkers(vehicles) {
@@ -243,15 +252,18 @@
       zoomHint.textContent = "Showing individual buses. Click any dot for details.";
       const showPermanentLabels = zoom >= LABEL_ZOOM_THRESHOLD;
 
-      vehicles.forEach(([lat, lon, _intensity, speed, route, busId]) => {
+      vehicles.forEach(([lat, lon, intensity, speed, route, busId, normalSpeed = null, delaySec = null]) => {
         const marker = L.circleMarker([lat, lon], {
           radius: zoom >= 15 ? 7 : 5,
-          fillColor: speedColor(speed),
+          fillColor: congestionColor(intensity),
           color: "#ffffff",
           weight: 1.5,
           opacity: 1,
           fillOpacity: 0.92
         });
+
+        const normalText = normalSpeed !== null ? `~${normalSpeed} km/h` : "learning…";
+        const delayText = formatDelay(delaySec);
 
         if (showPermanentLabels) {
           marker.bindTooltip(`${Math.round(speed)} km/h`, {
@@ -261,7 +273,7 @@
             className: "speed-label"
           });
         } else {
-          marker.bindTooltip(`Route ${route} • ${speed} km/h`, {
+          marker.bindTooltip(`Route ${route} • ${speed} km/h (${delayText})`, {
             direction: "top",
             offset: [0, -4]
           });
@@ -269,8 +281,9 @@
 
         marker.bindPopup(
           `<strong>Route ${route}</strong> (Bus #${busId})<br>` +
-          `Speed: <strong>${speed} km/h</strong><br>` +
-          `Status: ${speedStatus(speed)}`
+          `Speed: <strong>${speed} km/h</strong> (Area normal: ${normalText})<br>` +
+          `Schedule: <strong>${delayText}</strong><br>` +
+          `Status: ${congestionStatus(intensity)}`
         );
 
         marker.addTo(busLayer);
@@ -283,18 +296,15 @@
       const snap = historyData[index];
       const vehicles = snap.vehicles || [];
 
-      // Update heatmap layer: [lat, lon, intensity]
       const heatPoints = vehicles.map(v => [v[0], v[1], v[2]]);
       heatLayer.setLatLngs(heatPoints);
 
-      // Update timeline UI
       timeLabel.textContent = snap.label || snap.hour_key;
       const avgSpeed = vehicles.length
         ? (vehicles.reduce((sum, v) => sum + v[3], 0) / vehicles.length).toFixed(1)
         : "0.0";
       statsLabel.textContent = `${vehicles.length} buses • avg ${avgSpeed} km/h`;
 
-      // Update individual bus markers if zoomed in
       renderBusMarkers(vehicles);
     }
 
@@ -325,7 +335,6 @@
       }
     });
 
-    // Load rolling hourly history (cache-busted so Cloudflare serves fresh data)
     fetch(`history.json?t=${Date.now()}`)
       .then(res => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -338,7 +347,7 @@
         }
         historyData = data;
         slider.max = historyData.length - 1;
-        slider.value = historyData.length - 1; // Default to latest hour
+        slider.value = historyData.length - 1;
         slider.disabled = historyData.length <= 1;
         renderFrame(historyData.length - 1);
       })
