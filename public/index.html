@@ -3,9 +3,8 @@
   File: public/index.html
   Date: December 9, 2026
   Name: pkd
-  Description: Interactive Edmonton live & historical bus traffic congestion heatmap
-               with dark glass title banner, Full View reset button, area-normalized speeds,
-               and GTFS-RT schedule delays.
+  Description: Page structure for the interactive Edmonton live & historical
+               bus traffic congestion heatmap.
 -->
 <html lang="en">
 <head>
@@ -14,215 +13,10 @@
   <title>Edmonton Traffic Heatmap</title>
 
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css" />
+  <link rel="stylesheet" href="style.css?v=1" />
+
   <script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
   <script src="https://cdn.jsdelivr.net/gh/python-visualization/folium@main/folium/templates/leaflet_heat.min.js"></script>
-
-  <style>
-    * { box-sizing: border-box; }
-    html, body {
-      width: 100%;
-      height: 100%;
-      margin: 0;
-      padding: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    }
-    #map {
-      width: 100vw;
-      height: 100vh;
-    }
-
-    /* Shared floating panel style */
-    .panel {
-      position: absolute;
-      z-index: 1000;
-      background: rgba(255, 255, 255, 0.94);
-      backdrop-filter: blur(6px);
-      border-radius: 10px;
-      box-shadow: 0 2px 12px rgba(0, 0, 0, 0.18);
-      padding: 12px 14px;
-      color: #1f2937;
-      font-size: 13px;
-    }
-
-    /* Title Banner (top-center) */
-    .title-banner {
-      top: 12px;
-      left: 50%;
-      transform: translateX(-50%);
-      text-align: center;
-      padding: 11px 22px 10px;
-      pointer-events: none;
-      overflow: hidden;
-      background: linear-gradient(135deg, rgba(15, 23, 42, 0.94), rgba(30, 41, 59, 0.94));
-      border: 1px solid rgba(255, 255, 255, 0.14);
-      border-radius: 12px;
-      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
-    }
-    .title-banner::before {
-      content: "";
-      position: absolute;
-      top: 0;
-      left: 0;
-      right: 0;
-      height: 3px;
-      background: linear-gradient(90deg, #3b82f6, #22c55e, #f97316, #ef4444);
-    }
-    .title-banner h1 {
-      margin: 0;
-      font-size: 18px;
-      font-weight: 800;
-      letter-spacing: 0.02em;
-      color: #ffffff;
-      text-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 8px;
-    }
-    .title-banner p {
-      margin: 3px 0 0 0;
-      font-size: 12px;
-      font-weight: 500;
-      letter-spacing: 0.03em;
-      color: #e2e8f0;
-    }
-    .live-dot {
-      width: 9px;
-      height: 9px;
-      border-radius: 50%;
-      background: #22c55e;
-      animation: livePulse 2s infinite;
-      flex-shrink: 0;
-    }
-    @keyframes livePulse {
-      0%   { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.75); }
-      70%  { box-shadow: 0 0 0 8px rgba(34, 197, 94, 0); }
-      100% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0); }
-    }
-
-    /* Full View Button (top-right) */
-    .fullscreen-btn {
-      top: 12px;
-      right: 12px;
-      border: none;
-      cursor: pointer;
-      padding: 8px 12px;
-      font-weight: 600;
-    }
-    .fullscreen-btn:hover { background: #ffffff; }
-
-    /* Legend (bottom-right) */
-    .legend {
-      bottom: 24px;
-      right: 12px;
-      min-width: 225px;
-    }
-    .legend h4 {
-      margin: 0 0 8px 0;
-      font-size: 13px;
-      font-weight: 700;
-    }
-    .gradient-bar {
-      height: 10px;
-      border-radius: 5px;
-      background: linear-gradient(to right, blue, lime, orange, red);
-      margin-bottom: 6px;
-    }
-    .legend-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      margin: 4px 0;
-      font-size: 12px;
-    }
-    .swatch {
-      display: inline-block;
-      width: 10px;
-      height: 10px;
-      border-radius: 50%;
-      margin-right: 6px;
-      border: 1px solid rgba(0, 0, 0, 0.2);
-    }
-    .legend-note {
-      margin-top: 8px;
-      padding-top: 6px;
-      border-top: 1px solid #e5e7eb;
-      font-size: 11px;
-      color: #6b7280;
-    }
-
-    /* Time Slider (bottom-left) */
-    .timeline {
-      bottom: 24px;
-      left: 12px;
-      width: 320px;
-      max-width: calc(100vw - 24px);
-    }
-    .timeline-header {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-bottom: 6px;
-    }
-    .timeline-time {
-      font-weight: 700;
-      font-size: 13px;
-    }
-    .timeline-stats {
-      font-size: 11px;
-      color: #4b5563;
-    }
-    .timeline-controls {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-    }
-    #playBtn {
-      border: none;
-      background: #2563eb;
-      color: #fff;
-      border-radius: 6px;
-      padding: 5px 10px;
-      font-size: 12px;
-      font-weight: 600;
-      cursor: pointer;
-      min-width: 58px;
-    }
-    #playBtn:hover { background: #1d4ed8; }
-    #timeSlider {
-      flex: 1;
-      cursor: pointer;
-    }
-
-    /* Speed pill label when zoomed in closely */
-    .speed-label {
-      background: rgba(17, 24, 39, 0.85);
-      color: #fff;
-      border: none;
-      border-radius: 4px;
-      padding: 1px 5px;
-      font-size: 10px;
-      font-weight: 700;
-      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
-    }
-    .speed-label::before { display: none; }
-
-    @media (max-width: 640px) {
-      .title-banner {
-        top: 10px;
-        left: 54px;
-        right: 108px;
-        transform: none;
-        text-align: left;
-        padding: 7px 12px;
-      }
-      .title-banner h1 { font-size: 14px; justify-content: flex-start; }
-      .fullscreen-btn { top: 10px; right: 10px; padding: 7px 10px; font-size: 12px; }
-      .timeline { bottom: 12px; left: 10px; width: calc(100vw - 20px); }
-      .legend { top: 68px; right: 10px; bottom: auto; min-width: 195px; }
-    }
-  </style>
 </head>
 <body>
   <div id="map"></div>
@@ -231,12 +25,6 @@
   <button id="fullscreenBtn" class="panel fullscreen-btn" type="button" title="Zoom to fit Edmonton">
     ⛶ Full View
   </button>
-
-  <!-- Map Title Banner -->
-  <div class="panel title-banner">
-    <h1><span class="live-dot"></span>Edmonton Traffic Heatmap</h1>
-    <p>Live &amp; Hourly Congestion • ETS Bus Telemetry</p>
-  </div>
 
   <!-- Hourly History Slider -->
   <div class="panel timeline">
@@ -250,214 +38,38 @@
     </div>
   </div>
 
-  <!-- Color Legend -->
-  <div class="panel legend">
-    <h4>Traffic Congestion (vs. Normal)</h4>
-    <div class="gradient-bar"></div>
-    <div class="legend-row">
-      <span><span class="swatch" style="background:red;"></span>Heavy Congestion</span>
-      <strong>&lt; 50% normal / late</strong>
+  <!-- Title Banner + Color Legend Stack (bottom-right) -->
+  <div class="right-stack">
+    <div class="panel title-banner">
+      <h1><span class="live-dot"></span>Edmonton Traffic Heatmap</h1>
+      <p>Live &amp; Hourly Congestion • ETS Bus Telemetry</p>
     </div>
-    <div class="legend-row">
-      <span><span class="swatch" style="background:orange;"></span>Slow / Delayed</span>
-      <strong>50–75% normal</strong>
-    </div>
-    <div class="legend-row">
-      <span><span class="swatch" style="background:lime;"></span>Moderate Density</span>
-      <strong>Clustered flow</strong>
-    </div>
-    <div class="legend-row">
-      <span><span class="swatch" style="background:blue;"></span>Normal Flow</span>
-      <strong>75%+ / on time</strong>
-    </div>
-    <div class="legend-note" id="zoomHint">
-      Zoom in (level 14+) to inspect individual buses &amp; speeds.
+
+    <div class="panel legend">
+      <h4>Traffic Congestion (vs. Normal)</h4>
+      <div class="gradient-bar"></div>
+      <div class="legend-row">
+        <span><span class="swatch" style="background:red;"></span>Heavy Congestion</span>
+        <strong>&lt; 50% normal / late</strong>
+      </div>
+      <div class="legend-row">
+        <span><span class="swatch" style="background:orange;"></span>Slow / Delayed</span>
+        <strong>50–75% normal</strong>
+      </div>
+      <div class="legend-row">
+        <span><span class="swatch" style="background:lime;"></span>Moderate Density</span>
+        <strong>Clustered flow</strong>
+      </div>
+      <div class="legend-row">
+        <span><span class="swatch" style="background:blue;"></span>Normal Flow</span>
+        <strong>75%+ / on time</strong>
+      </div>
+      <div class="legend-note" id="zoomHint">
+        Zoom in (level 14+) to inspect individual buses &amp; speeds.
+      </div>
     </div>
   </div>
 
-  <script>
-    const BUS_ZOOM_THRESHOLD = 14;
-    const LABEL_ZOOM_THRESHOLD = 15;
-
-    // Southwest & Northeast corners of the Edmonton metro heatmap area
-    const EDMONTON_BOUNDS = [
-      [53.40, -113.71],
-      [53.66, -113.30]
-    ];
-
-    const map = L.map("map", {
-      center: [53.5461, -113.4938],
-      zoom: 11
-    });
-
-    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
-      maxZoom: 19,
-      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
-    }).addTo(map);
-
-    const heatLayer = L.heatLayer([], {
-      minOpacity: 0.45,
-      maxZoom: 13,
-      radius: 15,
-      blur: 10,
-      gradient: { 0.2: "blue", 0.4: "lime", 0.6: "orange", 1.0: "red" }
-    }).addTo(map);
-
-    const busLayer = L.layerGroup().addTo(map);
-
-    let historyData = [];
-    let currentIndex = 0;
-    let playTimer = null;
-
-    const slider = document.getElementById("timeSlider");
-    const playBtn = document.getElementById("playBtn");
-    const timeLabel = document.getElementById("timeLabel");
-    const statsLabel = document.getElementById("statsLabel");
-    const zoomHint = document.getElementById("zoomHint");
-    const fullscreenBtn = document.getElementById("fullscreenBtn");
-
-    function congestionColor(intensity) {
-      if (intensity >= 0.9) return "#dc2626";  // Red
-      if (intensity >= 0.5) return "#f97316";  // Orange
-      return "#2563eb";                        // Blue
-    }
-
-    function congestionStatus(intensity) {
-      if (intensity >= 0.9) return "Heavy congestion";
-      if (intensity >= 0.5) return "Slow / delayed";
-      return "Normal flow";
-    }
-
-    function formatDelay(delaySec) {
-      if (delaySec === null || delaySec === undefined) return "N/A";
-      const mins = Math.round(delaySec / 60);
-      if (Math.abs(mins) < 1) return "On time";
-      if (mins > 0) return `${mins} min late`;
-      return `${Math.abs(mins)} min early`;
-    }
-
-    function renderBusMarkers(vehicles) {
-      busLayer.clearLayers();
-      const zoom = map.getZoom();
-
-      if (zoom < BUS_ZOOM_THRESHOLD) {
-        zoomHint.textContent = "Zoom in (level 14+) to inspect individual buses & speeds.";
-        return;
-      }
-
-      zoomHint.textContent = "Showing individual buses. Click any dot for details.";
-      const showPermanentLabels = zoom >= LABEL_ZOOM_THRESHOLD;
-
-      vehicles.forEach(([lat, lon, intensity, speed, route, busId, normalSpeed = null, delaySec = null]) => {
-        const marker = L.circleMarker([lat, lon], {
-          radius: zoom >= 15 ? 7 : 5,
-          fillColor: congestionColor(intensity),
-          color: "#ffffff",
-          weight: 1.5,
-          opacity: 1,
-          fillOpacity: 0.92
-        });
-
-        const normalText = normalSpeed !== null ? `~${normalSpeed} km/h` : "learning…";
-        const delayText = formatDelay(delaySec);
-
-        if (showPermanentLabels) {
-          marker.bindTooltip(`${Math.round(speed)} km/h`, {
-            permanent: true,
-            direction: "top",
-            offset: [0, -6],
-            className: "speed-label"
-          });
-        } else {
-          marker.bindTooltip(`Route ${route} • ${speed} km/h (${delayText})`, {
-            direction: "top",
-            offset: [0, -4]
-          });
-        }
-
-        marker.bindPopup(
-          `<strong>Route ${route}</strong> (Bus #${busId})<br>` +
-          `Speed: <strong>${speed} km/h</strong> (Area normal: ${normalText})<br>` +
-          `Schedule: <strong>${delayText}</strong><br>` +
-          `Status: ${congestionStatus(intensity)}`
-        );
-
-        marker.addTo(busLayer);
-      });
-    }
-
-    function renderFrame(index) {
-      if (!historyData.length) return;
-      currentIndex = index;
-      const snap = historyData[index];
-      const vehicles = snap.vehicles || [];
-
-      const heatPoints = vehicles.map(v => [v[0], v[1], v[2]]);
-      heatLayer.setLatLngs(heatPoints);
-
-      timeLabel.textContent = snap.label || snap.hour_key;
-      const avgSpeed = vehicles.length
-        ? (vehicles.reduce((sum, v) => sum + v[3], 0) / vehicles.length).toFixed(1)
-        : "0.0";
-      statsLabel.textContent = `${vehicles.length} buses • avg ${avgSpeed} km/h`;
-
-      renderBusMarkers(vehicles);
-    }
-
-    slider.addEventListener("input", (e) => {
-      renderFrame(Number(e.target.value));
-    });
-
-    playBtn.addEventListener("click", () => {
-      if (playTimer) {
-        clearInterval(playTimer);
-        playTimer = null;
-        playBtn.textContent = "Play";
-        return;
-      }
-      if (historyData.length <= 1) return;
-
-      playBtn.textContent = "Pause";
-      playTimer = setInterval(() => {
-        const next = (currentIndex + 1) % historyData.length;
-        slider.value = next;
-        renderFrame(next);
-      }, 1200);
-    });
-
-    map.on("zoomend", () => {
-      if (historyData.length) {
-        renderBusMarkers(historyData[currentIndex].vehicles || []);
-      }
-    });
-
-    fullscreenBtn.addEventListener("click", () => {
-      map.fitBounds(EDMONTON_BOUNDS, {
-        padding: [20, 20],
-        animate: true
-      });
-    });
-
-    fetch(`history.json?t=${Date.now()}`)
-      .then(res => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return res.json();
-      })
-      .then(data => {
-        if (!Array.isArray(data) || !data.length) {
-          timeLabel.textContent = "No historical data yet";
-          return;
-        }
-        historyData = data;
-        slider.max = historyData.length - 1;
-        slider.value = historyData.length - 1;
-        slider.disabled = historyData.length <= 1;
-        renderFrame(historyData.length - 1);
-      })
-      .catch(err => {
-        console.error("Failed to load history.json:", err);
-        timeLabel.textContent = "Failed to load traffic data";
-      });
-  </script>
+  <script src="app.js?v=1"></script>
 </body>
 </html>
