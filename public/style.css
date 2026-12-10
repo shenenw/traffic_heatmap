@@ -142,11 +142,15 @@ html, body {
   border: 1px solid rgba(0, 0, 0, 0.2);
 }
 .legend-note {
-  margin-top: 8px;
-  padding-top: 6px;
-  border-top: 1px solid #e5e7eb;
-  font-size: 11px;
-  color: #6b7280;
+  margin-top: 10px;
+  padding: 7px 10px;
+  background: #eff6ff;
+  border: 1px solid #93c5fd;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.35;
+  color: #1e3a8a;
 }
 
 /* Time Slider (bottom-left) */
