@@ -4,13 +4,13 @@
   Date: December 9, 2026
   Name: pkd
   Description: Interactive Edmonton live & historical bus traffic congestion heatmap
-               using area-normalized speeds and GTFS-RT schedule delays.
+               with title banner, area-normalized speeds, and GTFS-RT schedule delays.
 -->
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>Edmonton Live & Historical Traffic Heatmap</title>
+  <title>Edmonton Traffic Heatmap</title>
 
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css" />
   <script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
@@ -41,6 +41,28 @@
       padding: 12px 14px;
       color: #1f2937;
       font-size: 13px;
+    }
+
+    /* Title Banner (top-center) */
+    .title-banner {
+      top: 12px;
+      left: 50%;
+      transform: translateX(-50%);
+      text-align: center;
+      padding: 8px 18px;
+      pointer-events: none;
+    }
+    .title-banner h1 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 800;
+      letter-spacing: -0.01em;
+      color: #111827;
+    }
+    .title-banner p {
+      margin: 2px 0 0 0;
+      font-size: 11px;
+      color: #4b5563;
     }
 
     /* Legend (bottom-right) */
@@ -141,13 +163,28 @@
     .speed-label::before { display: none; }
 
     @media (max-width: 640px) {
+      .title-banner {
+        top: 10px;
+        left: 54px;
+        right: 10px;
+        transform: none;
+        text-align: left;
+        padding: 7px 12px;
+      }
+      .title-banner h1 { font-size: 14px; }
       .timeline { bottom: 12px; left: 10px; width: calc(100vw - 20px); }
-      .legend { top: 10px; right: 10px; bottom: auto; }
+      .legend { top: 68px; right: 10px; bottom: auto; min-width: 195px; }
     }
   </style>
 </head>
 <body>
   <div id="map"></div>
+
+  <!-- Map Title Banner -->
+  <div class="panel title-banner">
+    <h1>Edmonton Traffic Heatmap</h1>
+    <p>Live &amp; Hourly Congestion via ETS Bus Telemetry</p>
+  </div>
 
   <!-- Hourly History Slider -->
   <div class="panel timeline">
