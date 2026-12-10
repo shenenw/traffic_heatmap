@@ -4,7 +4,7 @@
   Date: December 9, 2026
   Name: pkd
   Description: Interactive Edmonton live & historical bus traffic congestion heatmap
-               with title banner, area-normalized speeds, and GTFS-RT schedule delays.
+               with title banner, fullscreen toggle, area-normalized speeds, and GTFS-RT schedule delays.
 -->
 <html lang="en">
 <head>
@@ -64,6 +64,17 @@
       font-size: 11px;
       color: #4b5563;
     }
+
+    /* Fullscreen Toggle Button (top-right) */
+    .fullscreen-btn {
+      top: 12px;
+      right: 12px;
+      border: none;
+      cursor: pointer;
+      padding: 8px 12px;
+      font-weight: 600;
+    }
+    .fullscreen-btn:hover { background: #ffffff; }
 
     /* Legend (bottom-right) */
     .legend {
@@ -158,7 +169,7 @@
       padding: 1px 5px;
       font-size: 10px;
       font-weight: 700;
-      box-shadow: 0 1px 3px rgba(0,0,0,0.3);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
     }
     .speed-label::before { display: none; }
 
@@ -166,12 +177,13 @@
       .title-banner {
         top: 10px;
         left: 54px;
-        right: 10px;
+        right: 108px;
         transform: none;
         text-align: left;
         padding: 7px 12px;
       }
       .title-banner h1 { font-size: 14px; }
+      .fullscreen-btn { top: 10px; right: 10px; padding: 7px 10px; font-size: 12px; }
       .timeline { bottom: 12px; left: 10px; width: calc(100vw - 20px); }
       .legend { top: 68px; right: 10px; bottom: auto; min-width: 195px; }
     }
@@ -179,6 +191,11 @@
 </head>
 <body>
   <div id="map"></div>
+
+  <!-- Fullscreen Toggle Button -->
+  <button id="fullscreenBtn" class="panel fullscreen-btn" type="button" title="Toggle Fullscreen">
+    ⛶ Fullscreen
+  </button>
 
   <!-- Map Title Banner -->
   <div class="panel title-banner">
@@ -256,6 +273,7 @@
     const timeLabel = document.getElementById("timeLabel");
     const statsLabel = document.getElementById("statsLabel");
     const zoomHint = document.getElementById("zoomHint");
+    const fullscreenBtn = document.getElementById("fullscreenBtn");
 
     function congestionColor(intensity) {
       if (intensity >= 0.9) return "#dc2626";  // Red
@@ -359,39 +377,3 @@
       if (historyData.length <= 1) return;
 
       playBtn.textContent = "Pause";
-      playTimer = setInterval(() => {
-        const next = (currentIndex + 1) % historyData.length;
-        slider.value = next;
-        renderFrame(next);
-      }, 1200);
-    });
-
-    map.on("zoomend", () => {
-      if (historyData.length) {
-        renderBusMarkers(historyData[currentIndex].vehicles || []);
-      }
-    });
-
-    fetch(`history.json?t=${Date.now()}`)
-      .then(res => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return res.json();
-      })
-      .then(data => {
-        if (!Array.isArray(data) || !data.length) {
-          timeLabel.textContent = "No historical data yet";
-          return;
-        }
-        historyData = data;
-        slider.max = historyData.length - 1;
-        slider.value = historyData.length - 1;
-        slider.disabled = historyData.length <= 1;
-        renderFrame(historyData.length - 1);
-      })
-      .catch(err => {
-        console.error("Failed to load history.json:", err);
-        timeLabel.textContent = "Failed to load traffic data";
-      });
-  </script>
-</body>
-</html>
