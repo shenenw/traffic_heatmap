@@ -390,16 +390,6 @@
       }
     });
 
-    fullscreenBtn.addEventListener("click", () => {
-      const el = document.documentElement;
-      if (!document.fullscreenElement && !document.webkitFullscreenElement) {
-        if (el.requestFullscreen) el.requestFullscreen();
-        else if (el.webkitRequestFullscreen) el.webkitRequestFullscreen();
-      } else {
-        if (document.exitFullscreen) document.exitFullscreen();
-        else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
-      }
-    });
 
     // Southwest & Northeast corners of the Edmonton metro heatmap area
     const EDMONTON_BOUNDS = [
