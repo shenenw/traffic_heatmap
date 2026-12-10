@@ -2,7 +2,7 @@
   File: public/style.css
   Date: December 9, 2026
   Name: pkd
-  Description: Styles for the Edmonton Traffic Heatmap layout, dark title banner,
+  Description: Styles for the Edmonton Traffic Heatmap layout, high-contrast title banner,
                Full View button, hourly timeline slider, legend, and mobile breakpoints.
 */
 
@@ -54,7 +54,7 @@ html, body {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  width: 255px;
+  width: 270px;
 }
 .right-stack .panel {
   position: relative;
@@ -67,13 +67,13 @@ html, body {
 /* Title Banner (stacked directly above Legend) */
 .title-banner {
   text-align: left;
-  padding: 10px 14px 9px;
+  padding: 11px 14px 10px;
   pointer-events: none;
   overflow: hidden;
-  background: linear-gradient(135deg, rgba(15, 23, 42, 0.94), rgba(30, 41, 59, 0.94));
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: #0f172a;
+  border: 1px solid #334155;
   border-radius: 10px;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.3);
 }
 .title-banner::before {
   content: "";
@@ -86,20 +86,18 @@ html, body {
 }
 .title-banner h1 {
   margin: 0;
-  font-size: 15px;
-  font-weight: 800;
-  letter-spacing: 0.01em;
+  font-size: 16px;
+  font-weight: 700;
   color: #ffffff;
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
   display: flex;
   align-items: center;
   gap: 8px;
 }
 .title-banner p {
-  margin: 3px 0 0 0;
-  font-size: 11px;
-  font-weight: 500;
-  color: #e2e8f0;
+  margin: 4px 0 0 0;
+  font-size: 12px;
+  font-weight: 700;
+  color: #fcd34d;
 }
 .live-dot {
   width: 9px;
@@ -209,7 +207,7 @@ html, body {
 
 @media (max-width: 640px) {
   .fullscreen-btn { top: 10px; right: 10px; padding: 7px 10px; font-size: 12px; }
-  .right-stack { top: 52px; right: 10px; bottom: auto; width: 220px; }
-  .title-banner h1 { font-size: 13px; }
+  .right-stack { top: 52px; right: 10px; bottom: auto; width: 225px; }
+  .title-banner h1 { font-size: 14px; }
   .timeline { bottom: 12px; left: 10px; width: calc(100vw - 20px); }
 }
