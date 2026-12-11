@@ -59,7 +59,17 @@ export default {
       }
     }
 
-    // Serve public/index.html and any other static assets for all other paths
-    return env.ASSETS.fetch(request);
+    // Serve public/ static assets; force fresh reads on history.json
+    const response = await env.ASSETS.fetch(request);
+    if (url.pathname.endsWith("/history.json") || url.pathname === "/history.json") {
+      const headers = new Headers(response.headers);
+      headers.set("Cache-Control", "no-store, no-cache, must-revalidate");
+      return new Response(response.body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers
+      });
+    }
+    return response;
   }
 };
