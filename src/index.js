@@ -2,12 +2,19 @@
    File: src/index.js
    Date: December 11, 2026
    Description: Cloudflare Worker that fetches Edmonton GTFS-RT VehiclePositions
-                and TripUpdates directly on /api/live (zero GitHub Actions needed)
+                and TripUpdates directly on /api/live (with HTTP/HTTPS fallback)
                 and serves static frontend assets from ./public/.
    ========================================================================== */
 
-const VEHICLE_URL = "https://gtfs.edmonton.ca/TMGTFSRealTimeWebService/Vehicle/VehiclePositions.pb";
-const TRIP_UPDATE_URL = "https://gtfs.edmonton.ca/TMGTFSRealTimeWebService/TripUpdate/TripUpdates.pb";
+const VEHICLE_URLS = [
+  "http://gtfs.edmonton.ca/TMGTFSRealTimeWebService/Vehicle/VehiclePositions.pb",
+  "https://gtfs.edmonton.ca/TMGTFSRealTimeWebService/Vehicle/VehiclePositions.pb"
+];
+
+const TRIP_UPDATE_URLS = [
+  "http://gtfs.edmonton.ca/TMGTFSRealTimeWebService/TripUpdate/TripUpdates.pb",
+  "https://gtfs.edmonton.ca/TMGTFSRealTimeWebService/TripUpdate/TripUpdates.pb"
+];
 
 let cachedBaseline = null;
 
@@ -31,7 +38,6 @@ class PbReader {
       const byte = this.b[this.p++];
       val += (byte & 0x7f) * (2 ** shift);
       if ((byte & 0x80) === 0) {
-        // Handle negative int32 encoded as 10-byte two's complement varint
         if (shift >= 28 && val >= 2147483648) {
           return val > 4294967295 ? (val % 4294967296) - 4294967296 : val - 4294967296;
         }
@@ -243,6 +249,22 @@ function calculateCongestion(speedKmh, normalSpeed, delaySec) {
   return 0.2;
 }
 
+async function fetchFeedBytes(urls, headers) {
+  let lastError = "Unknown fetch error";
+  for (const url of urls) {
+    try {
+      const res = await fetch(url, { headers });
+      if (res.ok) {
+        return new Uint8Array(await res.arrayBuffer());
+      }
+      lastError = `${url} returned HTTP ${res.status}`;
+    } catch (err) {
+      lastError = `${url} failed: ${err.message}`;
+    }
+  }
+  throw new Error(lastError);
+}
+
 async function getBaseline(request, env) {
   if (cachedBaseline) return cachedBaseline;
   try {
@@ -278,24 +300,14 @@ async function handleLiveTraffic(request, env) {
     "Accept": "application/x-protobuf, application/octet-stream, */*"
   };
 
-  const [vehRes, tripRes, baseline] = await Promise.all([
-    fetch(VEHICLE_URL, { headers, cf: { cacheTtl: 20, cacheEverything: true } }),
-    fetch(TRIP_UPDATE_URL, { headers, cf: { cacheTtl: 20, cacheEverything: true } }).catch(() => null),
+  const [vehBytes, tripBytes, baseline] = await Promise.all([
+    fetchFeedBytes(VEHICLE_URLS, headers),
+    fetchFeedBytes(TRIP_UPDATE_URLS, headers).catch(() => null),
     getBaseline(request, env)
   ]);
 
-  if (!vehRes.ok) {
-    throw new Error(`ETS VehiclePositions returned HTTP ${vehRes.status}`);
-  }
-
-  const vehBytes = new Uint8Array(await vehRes.arrayBuffer());
   const rawVehicles = parseVehiclesFeed(vehBytes);
-
-  let tripDelays = new Map();
-  if (tripRes && tripRes.ok) {
-    const tripBytes = new Uint8Array(await tripRes.arrayBuffer());
-    tripDelays = parseTripUpdatesFeed(tripBytes);
-  }
+  const tripDelays = tripBytes ? parseTripUpdatesFeed(tripBytes) : new Map();
 
   const vehicles = [];
   for (const v of rawVehicles) {
