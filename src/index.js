@@ -1,9 +1,9 @@
 /* ==========================================================================
    File: src/index.js
    Date: December 11, 2026
-   Description: Cloudflare Worker that fetches Edmonton GTFS-RT VehiclePositions
-                and TripUpdates directly on /api/live (with HTTP/HTTPS fallback)
-                and serves static frontend assets from ./public/.
+   Description: Cloudflare Worker that provides live transit congestion,
+                maintains a 48-slot (24-hour) circular buffer in KV via cron,
+                and serves frontend assets from ./public/.
    ========================================================================== */
 
 const VEHICLE_URLS = [
@@ -26,14 +26,9 @@ class PbReader {
     this.end = end;
     this.dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   }
-
-  eof() {
-    return this.p >= this.end;
-  }
-
+  eof() { return this.p >= this.end; }
   varint() {
-    let val = 0;
-    let shift = 0;
+    let val = 0, shift = 0;
     while (this.p < this.end) {
       const byte = this.b[this.p++];
       val += (byte & 0x7f) * (2 ** shift);
@@ -47,34 +42,28 @@ class PbReader {
     }
     return val;
   }
-
   float32() {
     const v = this.dv.getFloat32(this.p, true);
     this.p += 4;
     return v;
   }
-
   sub() {
     const len = this.varint();
     const s = this.p;
     this.p = Math.min(this.end, s + len);
     return new PbReader(this.b, s, this.p);
   }
-
   str() {
     const len = this.varint();
     const s = this.p;
     this.p = Math.min(this.end, s + len);
     return new TextDecoder().decode(this.b.subarray(s, this.p));
   }
-
   skip(wireType) {
     if (wireType === 0) this.varint();
     else if (wireType === 1) this.p += 8;
-    else if (wireType === 2) {
-      const len = this.varint();
-      this.p += len;
-    } else if (wireType === 5) this.p += 4;
+    else if (wireType === 2) this.p += this.varint();
+    else if (wireType === 5) this.p += 4;
     else throw new Error("Unsupported wire type " + wireType);
   }
 }
@@ -117,7 +106,6 @@ function parseStopTimeUpdate(r) {
 function parseTripUpdatesFeed(bytes) {
   const delays = new Map();
   const root = new PbReader(bytes);
-
   while (!root.eof()) {
     const tag = root.varint();
     const field = tag >>> 3, wire = tag & 7;
@@ -141,13 +129,9 @@ function parseTripUpdatesFeed(bytes) {
           }
           const finalDelay = topDelay !== null ? topDelay : firstStuDelay;
           if (tripId && finalDelay !== null) delays.set(tripId, finalDelay);
-        } else {
-          ent.skip(ew);
-        }
+        } else ent.skip(ew);
       }
-    } else {
-      root.skip(wire);
-    }
+    } else root.skip(wire);
   }
   return delays;
 }
@@ -180,191 +164,6 @@ function parseVehicleDescriptor(r) {
 function parseVehiclesFeed(bytes) {
   const list = [];
   const root = new PbReader(bytes);
-
   while (!root.eof()) {
     const tag = root.varint();
-    const field = tag >>> 3, wire = tag & 7;
-    if (field === 2 && wire === 2) {
-      const ent = root.sub();
-      while (!ent.eof()) {
-        const etag = ent.varint();
-        const ef = etag >>> 3, ew = etag & 7;
-        if (ef === 4 && ew === 2) {
-          const vp = ent.sub();
-          let trip = { tripId: "", routeId: "N/A" };
-          let pos = null;
-          let busId = "Unknown";
-          while (!vp.eof()) {
-            const vtag = vp.varint();
-            const vf = vtag >>> 3, vw = vtag & 7;
-            if (vf === 1 && vw === 2) trip = parseTripDescriptor(vp.sub());
-            else if (vf === 2 && vw === 2) pos = parsePosition(vp.sub());
-            else if (vf === 8 && vw === 2) busId = parseVehicleDescriptor(vp.sub());
-            else vp.skip(vw);
-          }
-          if (pos && pos.lat !== null && pos.lon !== null) {
-            list.push({
-              lat: pos.lat,
-              lon: pos.lon,
-              speedMs: pos.speedMs || 0,
-              tripId: trip.tripId || "",
-              routeId: trip.routeId || "N/A",
-              busId
-            });
-          }
-        } else {
-          ent.skip(ew);
-        }
-      }
-    } else {
-      root.skip(wire);
-    }
-  }
-  return list;
-}
-
-function percentile(values, p) {
-  const ordered = [...values].sort((a, b) => a - b);
-  const idx = (ordered.length - 1) * (p / 100);
-  const lo = Math.floor(idx);
-  const hi = Math.ceil(idx);
-  if (lo === hi) return ordered[lo];
-  return ordered[lo] + (ordered[hi] - ordered[lo]) * (idx - lo);
-}
-
-function calculateCongestion(speedKmh, normalSpeed, delaySec) {
-  if (normalSpeed !== null && normalSpeed >= 10.0) {
-    const ratio = speedKmh / normalSpeed;
-    if (ratio < 0.50 || (ratio < 0.65 && delaySec !== null && delaySec >= 180)) return 1.0;
-    if (ratio < 0.75 || (ratio < 0.85 && delaySec !== null && delaySec >= 240)) return 0.6;
-    return 0.2;
-  }
-  if (delaySec !== null) {
-    if ((speedKmh < 20 && delaySec >= 180) || (speedKmh < 30 && delaySec >= 360)) return 1.0;
-    if ((speedKmh < 25 && delaySec >= 60) || (speedKmh < 40 && delaySec >= 180)) return 0.6;
-    return 0.2;
-  }
-  if (speedKmh < 15) return 0.6;
-  if (speedKmh < 35) return 0.4;
-  return 0.2;
-}
-
-async function fetchFeedBytes(urls, headers) {
-  let lastError = "Unknown fetch error";
-  for (const url of urls) {
-    try {
-      const res = await fetch(url, { headers });
-      if (res.ok) {
-        return new Uint8Array(await res.arrayBuffer());
-      }
-      lastError = `${url} returned HTTP ${res.status}`;
-    } catch (err) {
-      lastError = `${url} failed: ${err.message}`;
-    }
-  }
-  throw new Error(lastError);
-}
-
-async function getBaseline(request, env) {
-  if (cachedBaseline) return cachedBaseline;
-  try {
-    const bUrl = new URL("/baseline.json", request.url);
-    const res = await env.ASSETS.fetch(new Request(bUrl.toString()));
-    if (res.ok) {
-      const data = await res.json();
-      if (data && typeof data === "object" && !Array.isArray(data)) {
-        cachedBaseline = data;
-        return cachedBaseline;
-      }
-    }
-  } catch (_) {}
-  cachedBaseline = {};
-  return cachedBaseline;
-}
-
-function formatEdmontonLabel(date) {
-  return new Intl.DateTimeFormat("en-US", {
-    timeZone: "America/Edmonton",
-    month: "short",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: true,
-    timeZoneName: "short"
-  }).format(date);
-}
-
-async function handleLiveTraffic(request, env) {
-  const headers = {
-    "User-Agent": "EdmontonTrafficHeatmap/2.0 (+https://github.com/shenenw/traffic_heatmap)",
-    "Accept": "application/x-protobuf, application/octet-stream, */*"
-  };
-
-  const [vehBytes, tripBytes, baseline] = await Promise.all([
-    fetchFeedBytes(VEHICLE_URLS, headers),
-    fetchFeedBytes(TRIP_UPDATE_URLS, headers).catch(() => null),
-    getBaseline(request, env)
-  ]);
-
-  const rawVehicles = parseVehiclesFeed(vehBytes);
-  const tripDelays = tripBytes ? parseTripUpdatesFeed(tripBytes) : new Map();
-
-  const vehicles = [];
-  for (const v of rawVehicles) {
-    const speedKmh = v.speedMs * 3.6;
-    if (speedKmh > 110 || speedKmh < 7.0) continue;
-
-    const lat = Number(v.lat.toFixed(5));
-    const lon = Number(v.lon.toFixed(5));
-    const cellKey = `${lat.toFixed(3)},${lon.toFixed(3)}`;
-
-    const samples = Array.isArray(baseline[cellKey]) ? baseline[cellKey] : [];
-    const normalSpeed = samples.length >= 5 ? Number(percentile(samples, 80).toFixed(1)) : null;
-    const delaySec = v.tripId && tripDelays.has(v.tripId) ? tripDelays.get(v.tripId) : null;
-    const intensity = calculateCongestion(speedKmh, normalSpeed, delaySec);
-
-    vehicles.push([
-      lat,
-      lon,
-      intensity,
-      Number(speedKmh.toFixed(1)),
-      v.routeId,
-      v.busId,
-      normalSpeed,
-      delaySec
-    ]);
-  }
-
-  const now = new Date();
-  return {
-    label: formatEdmontonLabel(now),
-    timestamp: now.toISOString(),
-    vehicles
-  };
-}
-
-export default {
-  async fetch(request, env) {
-    const url = new URL(request.url);
-
-    if (url.pathname === "/api/live" || url.pathname === "/api/live/") {
-      try {
-        const snapshot = await handleLiveTraffic(request, env);
-        return new Response(JSON.stringify(snapshot), {
-          headers: {
-            "Content-Type": "application/json",
-            "Cache-Control": "public, max-age=20",
-            "Access-Control-Allow-Origin": "*"
-          }
-        });
-      } catch (err) {
-        return new Response(JSON.stringify({ error: err.message }), {
-          status: 502,
-          headers: { "Content-Type": "application/json" }
-        });
-      }
-    }
-
-    return env.ASSETS.fetch(request);
-  }
-};
+    const field = tag >>> 3, wire =
