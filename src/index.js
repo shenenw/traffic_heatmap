@@ -26,8 +26,10 @@ class PbReader {
     this.end = end;
     this.dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   }
-  eof() { return this.p >= this.end; }
- varint() {
+  eof() {
+    return this.p >= this.end;
+  }
+  varint() {
     let val = 0n, shift = 0n;
     while (this.p < this.end) {
       const byte = BigInt(this.b[this.p++]);
@@ -39,7 +41,6 @@ class PbReader {
     }
     return Number(BigInt.asIntN(32, val));
   }
-   
   float32() {
     const v = this.dv.getFloat32(this.p, true);
     this.p += 4;
@@ -64,13 +65,15 @@ class PbReader {
       this.p += 8;
     } else if (wireType === 2) {
       const len = this.varint();
-      this.p += len;
+      this.p = Math.min(this.end, this.p + len);
     } else if (wireType === 5) {
       this.p += 4;
     } else {
       throw new Error("Unsupported wire type " + wireType);
     }
   }
+}
+
 function parseTripDescriptor(r) {
   let tripId = "", routeId = "";
   while (!r.eof()) {
