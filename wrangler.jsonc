@@ -6,5 +6,14 @@
   "assets": {
     "directory": "./public/",
     "binding": "ASSETS"
+  },
+  "kv_namespaces": [
+    {
+      "binding": "TRAFFIC_DATA",
+      "id": "e4f4aa5f31424d80b9147eb221076a78"
+    }
+  ],
+  "triggers": {
+    "crons": ["*/30 * * * *"]
   }
 }
