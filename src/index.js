@@ -4,6 +4,44 @@
    Description: Cloudflare Worker that provides live transit congestion,
                 maintains a 48-slot (24-hour) circular buffer in KV via cron,
                 and serves frontend assets from ./public/.
+
+   ==========================================================================
+   CONGESTION & STATION-EXCLUSION ALGORITHM
+   ==========================================================================
+   ETS GTFS-RT feeds do not populate `congestion_level` and rarely populate
+   `current_status` (~1–2% of buses). At any instant, ~45–55% of buses report
+   < 7 km/h due to transit center layovers, passenger boarding, or red lights.
+
+   To separate real road congestion from transit stations and routine stops,
+   each bus passes through a 5-stage pipeline:
+
+     1. GPS Spike Cutoff:
+        Drop any reading > 110 km/h.
+
+     2. Actively Moving Buses (>= 7 km/h):
+        Score immediately using instantaneous speed.
+
+     3. Layover & Stale-Trip Exclusion (for buses < 7 km/h):
+        Drop if:
+          - currentStatus === 1 (STOPPED_AT, when populated), OR
+          - currentStopSequence <= 1 (trip-start layover at a transit hub), OR
+          - delaySec > 1800 (30+ min late; typically stalled/garaged/stale).
+
+     4. Short-Window Movement Check (for remaining mid-route buses < 7 km/h):
+        Compare current GPS position to the bus's cached anchor from 45–240 s
+        earlier (stored in Worker isolate memory — zero KV writes):
+          - No anchor or displacement < 50 m -> Drop (likely parked/layover).
+          - Displacement >= 50 m -> Compute effective speed = (dist / dt) * 3.6.
+            • Fast recovery (e.g., 24 km/h) -> scores Normal (prevents false
+              red dots from late buses briefly stopped at a red light).
+            • Slow crawl (e.g., 9 km/h) -> scores Slow/Congested.
+            • If effective speed is still < 7 km/h, require delaySec >= 180
+              (3+ min late) to confirm congestion.
+
+     5. Baseline & Delay Scoring:
+        Compare effective speed against the ~100 m cell's 80th-percentile
+        normal speed (baseline.json) and live schedule delay (TripUpdates.pb)
+        to assign intensity: 1.0 (Red), 0.6 (Orange), or 0.2 (Blue).
    ========================================================================== */
 
 const VEHICLE_URLS = [
@@ -16,13 +54,19 @@ const TRIP_UPDATE_URLS = [
   "https://gtfs.edmonton.ca/TMGTFSRealTimeWebService/TripUpdate/TripUpdates.pb"
 ];
 
-const STOP_STATUS_NAMES = {
-  0: "INCOMING_AT",
-  1: "STOPPED_AT",
-  2: "IN_TRANSIT_TO"
-};
+// Tuning constants for station exclusion & short-window movement recovery
+const MIN_MOVING_SPEED_KMH = 7.0;
+const MAX_VALID_SPEED_KMH = 110.0;
+const MAX_STOPPED_DELAY_SEC = 1800;    // Ignore stopped buses > 30 min late (stale/garaged)
+const MIN_CREEP_CONFIRM_DELAY_SEC = 180; // Require 3+ min delay if recovered avg speed < 7 km/h
+const MIN_TRACK_WINDOW_MS = 45 * 1000;   // Minimum 45 s between GPS samples
+const MAX_TRACK_WINDOW_MS = 240 * 1000;  // Maximum 4 min between GPS samples
+const MIN_DISPLACEMENT_METERS = 50;      // < 50 m over 45–240 s = parked / terminal layover
 
 let cachedBaseline = null;
+
+// In-memory anchor map: busId -> { lat, lon, ts }
+const prevBusPositions = new Map();
 
 /* --- Minimal Protobuf Wire Reader for GTFS-RT (.pb) --- */
 class PbReader {
@@ -190,7 +234,6 @@ function parseVehiclesFeed(bytes) {
           let pos = null, busId = "Unknown";
           let currentStopSequence = null;
           let currentStatus = null;
-          let stopId = null;
 
           while (!vp.eof()) {
             const vtag = vp.varint();
@@ -199,7 +242,6 @@ function parseVehiclesFeed(bytes) {
             else if (vf === 2 && vw === 2) pos = parsePosition(vp.sub());
             else if (vf === 3 && vw === 0) currentStopSequence = vp.varint();
             else if (vf === 4 && vw === 0) currentStatus = vp.varint();
-            else if (vf === 7 && vw === 2) stopId = vp.str();
             else if (vf === 8 && vw === 2) busId = parseVehicleDescriptor(vp.sub());
             else vp.skip(vw);
           }
@@ -212,8 +254,7 @@ function parseVehiclesFeed(bytes) {
               routeId: trip.routeId,
               busId,
               currentStopSequence,
-              currentStatus,
-              stopId
+              currentStatus
             });
           }
         } else ent.skip(ew);
@@ -221,6 +262,18 @@ function parseVehiclesFeed(bytes) {
     } else root.skip(wire);
   }
   return list;
+}
+
+/* --- Geometry & Statistics Helpers --- */
+function haversineMeters(lat1, lon1, lat2, lon2) {
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const R = 6371000;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
 function percentile(values, p) {
@@ -232,6 +285,68 @@ function percentile(values, p) {
   return ordered[lo] + (ordered[hi] - ordered[lo]) * (idx - lo);
 }
 
+/* --- Stage 1–4: Effective Speed & Station-Exclusion Resolver --- */
+function resolveEffectiveSpeed(vehicle, delaySec, nowMs) {
+  const instSpeedKmh = vehicle.speedMs * 3.6;
+
+  // Stage 1: Discard impossible GPS speed spikes
+  if (instSpeedKmh > MAX_VALID_SPEED_KMH) return null;
+
+  // Read prior position anchor before refreshing it
+  const prev = prevBusPositions.get(vehicle.busId);
+
+  // Refresh anchor only if missing or at least MIN_TRACK_WINDOW_MS old,
+  // so rapid manual refreshes don't erase the 45–240 s comparison window.
+  if (!prev || (nowMs - prev.ts) >= MIN_TRACK_WINDOW_MS) {
+    prevBusPositions.set(vehicle.busId, {
+      lat: vehicle.lat,
+      lon: vehicle.lon,
+      ts: nowMs
+    });
+  }
+
+  // Stage 2: Actively moving buses are scored directly
+  if (instSpeedKmh >= MIN_MOVING_SPEED_KMH) {
+    return instSpeedKmh;
+  }
+
+  // Stage 3: Exclude transit-station layovers & stale/garaged trips
+  if (vehicle.currentStatus === 1) return null; // Explicit STOPPED_AT
+  if (vehicle.currentStopSequence !== null && vehicle.currentStopSequence <= 1) return null;
+  if (delaySec !== null && delaySec > MAX_STOPPED_DELAY_SEC) return null;
+
+  // Stage 4: Short-window displacement check for paused/creeping mid-route buses
+  if (!prev) return null;
+  const dtMs = nowMs - prev.ts;
+  if (dtMs < MIN_TRACK_WINDOW_MS || dtMs > MAX_TRACK_WINDOW_MS) return null;
+
+  const distMeters = haversineMeters(prev.lat, prev.lon, vehicle.lat, vehicle.lon);
+  if (distMeters < MIN_DISPLACEMENT_METERS) {
+    // Bus stayed within 50 m for 45–240 s -> likely terminal layover or parked
+    return null;
+  }
+
+  const avgSpeedKmh = (distMeters / (dtMs / 1000)) * 3.6;
+  if (avgSpeedKmh > MAX_VALID_SPEED_KMH) return null;
+
+  // If even the multi-minute average is < 7 km/h, require 3+ min schedule delay
+  if (avgSpeedKmh < MIN_MOVING_SPEED_KMH && (delaySec === null || delaySec < MIN_CREEP_CONFIRM_DELAY_SEC)) {
+    return null;
+  }
+
+  return avgSpeedKmh;
+}
+
+function prunePositionCache(nowMs) {
+  const expiryMs = MAX_TRACK_WINDOW_MS + 60 * 1000;
+  for (const [busId, entry] of prevBusPositions.entries()) {
+    if (nowMs - entry.ts > expiryMs) {
+      prevBusPositions.delete(busId);
+    }
+  }
+}
+
+/* --- Stage 5: Congestion Intensity Scoring --- */
 function calculateCongestion(speedKmh, normalSpeed, delaySec) {
   if (normalSpeed !== null && normalSpeed >= 10.0) {
     const ratio = speedKmh / normalSpeed;
@@ -305,10 +420,15 @@ async function handleLiveTraffic(request, env) {
   const rawVehicles = parseVehiclesFeed(vehBytes);
   const tripDelays = tripBytes ? parseTripUpdatesFeed(tripBytes) : new Map();
 
+  const now = new Date();
+  const nowMs = now.getTime();
+  prunePositionCache(nowMs);
+
   const vehicles = [];
   for (const v of rawVehicles) {
-    const speedKmh = v.speedMs * 3.6;
-    if (speedKmh > 110 || speedKmh < 7.0) continue;
+    const delaySec = v.tripId && tripDelays.has(v.tripId) ? tripDelays.get(v.tripId) : null;
+    const effectiveSpeedKmh = resolveEffectiveSpeed(v, delaySec, nowMs);
+    if (effectiveSpeedKmh === null) continue;
 
     const lat = Number(v.lat.toFixed(5));
     const lon = Number(v.lon.toFixed(5));
@@ -316,14 +436,13 @@ async function handleLiveTraffic(request, env) {
 
     const samples = Array.isArray(baseline[cellKey]) ? baseline[cellKey] : [];
     const normalSpeed = samples.length >= 5 ? Number(percentile(samples, 80).toFixed(1)) : null;
-    const delaySec = v.tripId && tripDelays.has(v.tripId) ? tripDelays.get(v.tripId) : null;
-    const intensity = calculateCongestion(speedKmh, normalSpeed, delaySec);
+    const intensity = calculateCongestion(effectiveSpeedKmh, normalSpeed, delaySec);
 
     vehicles.push([
       lat,
       lon,
       intensity,
-      Number(speedKmh.toFixed(1)),
+      Number(effectiveSpeedKmh.toFixed(1)),
       v.routeId,
       v.busId,
       normalSpeed,
@@ -331,7 +450,6 @@ async function handleLiveTraffic(request, env) {
     ]);
   }
 
-  const now = new Date();
   const edmFormatter = new Intl.DateTimeFormat("en-US", {
     timeZone: "America/Edmonton",
     year: "numeric", month: "2-digit", day: "2-digit",
@@ -346,78 +464,6 @@ async function handleLiveTraffic(request, env) {
     label: formatEdmontonLabel(now),
     timestamp: now.toISOString(),
     vehicles
-  };
-}
-
-async function handleDebugFeed(minDelaySec = 180) {
-  const headers = {
-    "User-Agent": "EdmontonTrafficHeatmap/2.0 (+https://github.com/shenenw/traffic_heatmap)",
-    "Accept": "application/x-protobuf, application/octet-stream, */*"
-  };
-
-  const [vehBytes, tripBytes] = await Promise.all([
-    fetchFeedBytes(VEHICLE_URLS, headers),
-    fetchFeedBytes(TRIP_UPDATE_URLS, headers).catch(() => null)
-  ]);
-
-  const rawVehicles = parseVehiclesFeed(vehBytes);
-  const tripDelays = tripBytes ? parseTripUpdatesFeed(tripBytes) : new Map();
-
-  let stoppedUnder7Kmh = 0;
-  let stoppedSeq1Count = 0;
-  let stoppedMidRouteCount = 0;
-  const delayBuckets = { "180_to_299s": 0, "300_to_599s": 0, "600s_plus": 0 };
-  const suspectStopped = [];
-
-  for (const v of rawVehicles) {
-    const speedKmh = Number((v.speedMs * 3.6).toFixed(1));
-    if (speedKmh >= 7.0) continue;
-
-    stoppedUnder7Kmh++;
-    if (v.currentStopSequence !== null && v.currentStopSequence <= 1) {
-      stoppedSeq1Count++;
-      continue;
-    }
-
-    stoppedMidRouteCount++;
-    const delaySec = v.tripId && tripDelays.has(v.tripId) ? tripDelays.get(v.tripId) : null;
-    if (delaySec === null || delaySec < minDelaySec) continue;
-
-    if (delaySec >= 600) delayBuckets["600s_plus"]++;
-    else if (delaySec >= 300) delayBuckets["300_to_599s"]++;
-    else delayBuckets["180_to_299s"]++;
-
-    const lat = Number(v.lat.toFixed(5));
-    const lon = Number(v.lon.toFixed(5));
-    suspectStopped.push({
-      busId: v.busId,
-      routeId: v.routeId,
-      speedKmh,
-      delaySec,
-      delayMin: Number((delaySec / 60).toFixed(1)),
-      stopId: v.stopId,
-      currentStopSequence: v.currentStopSequence,
-      currentStatus: v.currentStatus !== null
-        ? (STOP_STATUS_NAMES[v.currentStatus] || `UNKNOWN_${v.currentStatus}`)
-        : "null",
-      lat,
-      lon,
-      osmLink: `https://www.openstreetmap.org/?mlat=${lat}&mlon=${lon}#map=17/${lat}/${lon}`
-    });
-  }
-
-  suspectStopped.sort((a, b) => b.delaySec - a.delaySec);
-
-  return {
-    checkedAt: formatEdmontonLabel(new Date()),
-    minDelaySec,
-    totalRawVehicles: rawVehicles.length,
-    stoppedUnder7Kmh,
-    stoppedSeq1Count,
-    stoppedMidRouteCount,
-    suspectStoppedCount: suspectStopped.length,
-    delayBuckets,
-    suspectStoppedBuses: suspectStopped.slice(0, 25)
   };
 }
 
@@ -462,19 +508,6 @@ export default {
 
     if (url.pathname === "/api/live" || url.pathname === "/api/live/") {
       try {
-        if (url.searchParams.get("debug") === "1") {
-          const minDelayParam = Number(url.searchParams.get("minDelay"));
-          const minDelaySec = Number.isFinite(minDelayParam) && minDelayParam >= 0 ? minDelayParam : 180;
-          const debugReport = await handleDebugFeed(minDelaySec);
-          return new Response(JSON.stringify(debugReport, null, 2), {
-            headers: {
-              "Content-Type": "application/json",
-              "Cache-Control": "no-store",
-              "Access-Control-Allow-Origin": "*"
-            }
-          });
-        }
-
         const snapshot = await handleLiveTraffic(request, env);
         return new Response(JSON.stringify(snapshot), {
           headers: {
