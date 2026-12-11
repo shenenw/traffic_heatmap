@@ -4,7 +4,431 @@
   Name: pkd
   Description: Styles for the Edmonton Traffic Heatmap layout, high-contrast title banner,
                Full View button, hourly timeline slider, and device-aware adaptive legend.
+*//*
+  File: public/style.css
+  Date: December 11, 2026
+  Name: pkd
+  Description: Styles for the live-only Edmonton Traffic Heatmap layout, high-contrast
+               title banner, Full View button, live status bar, principle link, and
+               device-aware adaptive legend.
 */
+
+* { box-sizing: border-box; }
+
+html, body {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+
+#map {
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+}
+
+/* Shared floating panel style */
+.panel {
+  position: absolute;
+  z-index: 1000;
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(6px);
+  border-radius: 10px;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.18);
+  padding: 12px 14px;
+  color: #1f2937;
+  font-size: 13px;
+}
+
+/* Full View Button (top-right) */
+.fullscreen-btn {
+  top: 12px;
+  right: 12px;
+  border: none;
+  cursor: pointer;
+  padding: 8px 12px;
+  font-weight: 600;
+}
+.fullscreen-btn:hover { background: #ffffff; }
+
+/* Live Status Bar (bottom-left) */
+.live-status {
+  bottom: 24px;
+  left: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 340px;
+  max-width: calc(100vw - 24px);
+  padding: 10px 12px;
+}
+.live-status-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.live-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: #dcfce7;
+  border: 1px solid #86efac;
+  color: #15803d;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  flex-shrink: 0;
+}
+.live-status-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.live-time {
+  font-weight: 700;
+  font-size: 12.5px;
+  color: #0f172a;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.live-stats {
+  font-size: 11px;
+  color: #4b5563;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#refreshBtn {
+  border: none;
+  background: #2563eb;
+  color: #ffffff;
+  border-radius: 6px;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+#refreshBtn:hover { background: #1d4ed8; }
+#refreshBtn:disabled {
+  background: #93c5fd;
+  cursor: wait;
+}
+
+/* Bottom-Right Stack (Title + Principle Link + Legend — Desktop / Laptop Default) */
+.right-stack {
+  position: absolute;
+  bottom: 24px;
+  right: 12px;
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 270px;
+}
+.right-stack .panel {
+  position: relative;
+  top: auto;
+  right: auto;
+  bottom: auto;
+  left: auto;
+}
+
+/* Title Banner */
+.title-banner {
+  text-align: left;
+  padding: 11px 14px 10px;
+  pointer-events: none;
+  overflow: hidden;
+  background: #0f172a;
+  border: 1px solid #334155;
+  border-radius: 10px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.3);
+}
+.title-banner::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 3px;
+  background: linear-gradient(90deg, #3b82f6, #22c55e, #f97316, #ef4444);
+}
+.title-banner h1 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: #ffffff;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.title-banner p {
+  margin: 4px 0 0 0;
+  font-size: 12px;
+  font-weight: 700;
+  color: #fcd34d;
+}
+.live-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #22c55e;
+  animation: livePulse 2s infinite;
+  flex-shrink: 0;
+}
+@keyframes livePulse {
+  0%   { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.75); }
+  70%  { box-shadow: 0 0 0 8px rgba(34, 197, 94, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0); }
+}
+
+/* Legend & Toggle Header (Desktop / Laptop Default) */
+.legend-toggle {
+  all: unset;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  margin: 0 0 8px 0;
+  font-size: 13px;
+  font-weight: 700;
+  color: #1f2937;
+  cursor: default;
+}
+.legend-title-compact,
+.legend-mini-bar,
+.legend-chevron {
+  display: none;
+}
+.gradient-bar {
+  height: 10px;
+  border-radius: 5px;
+  background: linear-gradient(to right, blue, lime, orange, red);
+  margin-bottom: 6px;
+}
+.legend-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 4px 0;
+  font-size: 12px;
+}
+.swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  margin-right: 6px;
+  border: 1px solid rgba(0, 0, 0, 0.2);
+}
+.legend-note {
+  margin-top: 10px;
+  padding: 7px 10px;
+  background: #eff6ff;
+  border: 1px solid #93c5fd;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.35;
+  color: #1e3a8a;
+}
+
+/* Speed pill label when zoomed in closely */
+.speed-label {
+  background: rgba(17, 24, 39, 0.85);
+  color: #fff;
+  border: none;
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-size: 10px;
+  font-weight: 700;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+}
+.speed-label::before { display: none; }
+
+/* Principle of Operation Link */
+.principle-link {
+  display: inline-block;
+  align-self: flex-start;
+  padding: 5px 10px;
+  border-radius: 7px;
+  background: rgba(15, 23, 42, 0.88);
+  color: #e2e8f0;
+  font-size: 11.5px;
+  font-weight: 600;
+  text-decoration: none;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+}
+.principle-link:hover {
+  background: #0f172a;
+  color: #fcd34d;
+}
+
+/* =========================================================
+   Mobile Device Layout (set via JS data-device="mobile")
+   Works in both portrait and landscape on mobile phones
+   ========================================================= */
+body[data-device="mobile"] .fullscreen-btn {
+  top: 10px;
+  right: 10px;
+  padding: 6px 10px;
+  font-size: 12px;
+}
+
+body[data-device="mobile"] .right-stack {
+  top: 46px;
+  right: 10px;
+  bottom: auto;
+  width: auto;
+  max-width: min(220px, calc(100vw - 64px));
+  align-items: flex-end;
+  gap: 6px;
+}
+
+body[data-device="mobile"] .title-banner {
+  padding: 6px 10px;
+  border-radius: 8px;
+}
+
+body[data-device="mobile"] .title-banner h1 {
+  font-size: 12.5px;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+body[data-device="mobile"] .title-banner p {
+  display: none;
+}
+
+body[data-device="mobile"] .live-dot {
+  width: 7px;
+  height: 7px;
+}
+
+body[data-device="mobile"] .legend {
+  width: 215px;
+  max-width: 100%;
+  padding: 8px 10px;
+  border-radius: 8px;
+}
+
+body[data-device="mobile"] .legend-toggle {
+  cursor: pointer;
+  gap: 8px;
+  font-size: 12.5px;
+  margin-bottom: 6px;
+}
+
+body[data-device="mobile"] .legend-title-full {
+  display: none;
+}
+
+body[data-device="mobile"] .legend-title-compact {
+  display: inline-block;
+}
+
+body[data-device="mobile"] .legend-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: #e2e8f0;
+  font-size: 0;
+  flex-shrink: 0;
+  transition: transform 0.2s ease, background 0.15s ease;
+}
+
+body[data-device="mobile"] .legend-chevron::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-right: 2.3px solid #0f172a;
+  border-bottom: 2.3px solid #0f172a;
+  transform: translateY(2px) rotate(-135deg);
+}
+
+body[data-device="mobile"] .legend-mini-bar {
+  display: inline-block;
+  flex: 1;
+  min-width: 44px;
+  height: 7px;
+  border-radius: 999px;
+  background: linear-gradient(to right, blue, lime, orange, red);
+}
+
+/* Collapsed pill state on mobile */
+body[data-device="mobile"] .legend.is-collapsed {
+  width: auto;
+  padding: 5px 8px 5px 11px;
+}
+
+body[data-device="mobile"] .legend.is-collapsed .legend-toggle {
+  margin-bottom: 0;
+}
+
+body[data-device="mobile"] .legend.is-collapsed .legend-body {
+  display: none;
+}
+
+body[data-device="mobile"] .legend.is-collapsed .legend-chevron {
+  transform: rotate(180deg);
+}
+
+body[data-device="mobile"] .gradient-bar {
+  height: 7px;
+  margin-bottom: 5px;
+}
+
+body[data-device="mobile"] .legend-row {
+  font-size: 11px;
+  gap: 6px;
+  margin: 3px 0;
+}
+
+body[data-device="mobile"] .swatch {
+  width: 8px;
+  height: 8px;
+  margin-right: 4px;
+}
+
+body[data-device="mobile"] .legend-note {
+  margin-top: 6px;
+  padding: 5px 7px;
+  font-size: 10.5px;
+}
+
+body[data-device="mobile"] .principle-link {
+  align-self: flex-end;
+  font-size: 11px;
+  padding: 4px 8px;
+}
+
+body[data-device="mobile"] .live-status {
+  bottom: 20px;
+  left: 10px;
+  padding: 8px 10px;
+  width: min(350px, calc(100vw - 20px));
+}
+
+@media (max-width: 640px) {
+  body[data-device="mobile"] .live-status {
+    width: calc(100vw - 20px);
+  }
+}
+
 
 * { box-sizing: border-box; }
 
