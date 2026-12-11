@@ -22,14 +22,6 @@ const STOP_STATUS_NAMES = {
   2: "IN_TRANSIT_TO"
 };
 
-const CONGESTION_LEVEL_NAMES = {
-  0: "UNKNOWN_CONGESTION_LEVEL",
-  1: "RUNNING_SMOOTHLY",
-  2: "STOP_AND_GO",
-  3: "CONGESTION",
-  4: "SEVERE_CONGESTION"
-};
-
 let cachedBaseline = null;
 
 /* --- Minimal Protobuf Wire Reader for GTFS-RT (.pb) --- */
@@ -198,7 +190,6 @@ function parseVehiclesFeed(bytes) {
           let pos = null, busId = "Unknown";
           let currentStopSequence = null;
           let currentStatus = null;
-          let congestionLevel = null;
           let stopId = null;
 
           while (!vp.eof()) {
@@ -208,7 +199,6 @@ function parseVehiclesFeed(bytes) {
             else if (vf === 2 && vw === 2) pos = parsePosition(vp.sub());
             else if (vf === 3 && vw === 0) currentStopSequence = vp.varint();
             else if (vf === 4 && vw === 0) currentStatus = vp.varint();
-            else if (vf === 6 && vw === 0) congestionLevel = vp.varint();
             else if (vf === 7 && vw === 2) stopId = vp.str();
             else if (vf === 8 && vw === 2) busId = parseVehicleDescriptor(vp.sub());
             else vp.skip(vw);
@@ -223,7 +213,6 @@ function parseVehiclesFeed(bytes) {
               busId,
               currentStopSequence,
               currentStatus,
-              congestionLevel,
               stopId
             });
           }
@@ -360,7 +349,7 @@ async function handleLiveTraffic(request, env) {
   };
 }
 
-async function handleDebugFeed() {
+async function handleDebugFeed(minDelaySec = 180) {
   const headers = {
     "User-Agent": "EdmontonTrafficHeatmap/2.0 (+https://github.com/shenenw/traffic_heatmap)",
     "Accept": "application/x-protobuf, application/octet-stream, */*"
@@ -374,67 +363,61 @@ async function handleDebugFeed() {
   const rawVehicles = parseVehiclesFeed(vehBytes);
   const tripDelays = tripBytes ? parseTripUpdatesFeed(tripBytes) : new Map();
 
-  const fieldPresence = {
-    hasCurrentStatus: 0,
-    hasStopId: 0,
-    hasCurrentStopSequence: 0,
-    hasCongestionLevel: 0,
-    hasTripDelay: 0
-  };
-  const currentStatusBreakdown = {};
-  const congestionLevelBreakdown = {};
-  const stoppedBuses = [];
-  const movingBuses = [];
+  let stoppedUnder7Kmh = 0;
+  let stoppedSeq1Count = 0;
+  let stoppedMidRouteCount = 0;
+  const delayBuckets = { "180_to_299s": 0, "300_to_599s": 0, "600s_plus": 0 };
+  const suspectStopped = [];
 
   for (const v of rawVehicles) {
     const speedKmh = Number((v.speedMs * 3.6).toFixed(1));
+    if (speedKmh >= 7.0) continue;
+
+    stoppedUnder7Kmh++;
+    if (v.currentStopSequence !== null && v.currentStopSequence <= 1) {
+      stoppedSeq1Count++;
+      continue;
+    }
+
+    stoppedMidRouteCount++;
     const delaySec = v.tripId && tripDelays.has(v.tripId) ? tripDelays.get(v.tripId) : null;
+    if (delaySec === null || delaySec < minDelaySec) continue;
 
-    if (v.currentStatus !== null) fieldPresence.hasCurrentStatus++;
-    if (v.stopId) fieldPresence.hasStopId++;
-    if (v.currentStopSequence !== null) fieldPresence.hasCurrentStopSequence++;
-    if (v.congestionLevel !== null) fieldPresence.hasCongestionLevel++;
-    if (delaySec !== null) fieldPresence.hasTripDelay++;
+    if (delaySec >= 600) delayBuckets["600s_plus"]++;
+    else if (delaySec >= 300) delayBuckets["300_to_599s"]++;
+    else delayBuckets["180_to_299s"]++;
 
-    const statusKey = v.currentStatus !== null
-      ? (STOP_STATUS_NAMES[v.currentStatus] || `UNKNOWN_${v.currentStatus}`)
-      : "null";
-    currentStatusBreakdown[statusKey] = (currentStatusBreakdown[statusKey] || 0) + 1;
-
-    const congKey = v.congestionLevel !== null
-      ? (CONGESTION_LEVEL_NAMES[v.congestionLevel] || `UNKNOWN_${v.congestionLevel}`)
-      : "null";
-    congestionLevelBreakdown[congKey] = (congestionLevelBreakdown[congKey] || 0) + 1;
-
-    const entry = {
+    const lat = Number(v.lat.toFixed(5));
+    const lon = Number(v.lon.toFixed(5));
+    suspectStopped.push({
       busId: v.busId,
       routeId: v.routeId,
       speedKmh,
-      currentStatus: statusKey,
+      delaySec,
+      delayMin: Number((delaySec / 60).toFixed(1)),
       stopId: v.stopId,
       currentStopSequence: v.currentStopSequence,
-      congestionLevel: congKey,
-      delaySec,
-      lat: Number(v.lat.toFixed(5)),
-      lon: Number(v.lon.toFixed(5))
-    };
-
-    if (speedKmh < 7.0) {
-      if (stoppedBuses.length < 10) stoppedBuses.push(entry);
-    } else if (speedKmh <= 110) {
-      if (movingBuses.length < 5) movingBuses.push(entry);
-    }
+      currentStatus: v.currentStatus !== null
+        ? (STOP_STATUS_NAMES[v.currentStatus] || `UNKNOWN_${v.currentStatus}`)
+        : "null",
+      lat,
+      lon,
+      osmLink: `https://www.openstreetmap.org/?mlat=${lat}&mlon=${lon}#map=17/${lat}/${lon}`
+    });
   }
+
+  suspectStopped.sort((a, b) => b.delaySec - a.delaySec);
 
   return {
     checkedAt: formatEdmontonLabel(new Date()),
+    minDelaySec,
     totalRawVehicles: rawVehicles.length,
-    stoppedUnder7Kmh: rawVehicles.filter(v => v.speedMs * 3.6 < 7.0).length,
-    fieldPresence,
-    currentStatusBreakdown,
-    congestionLevelBreakdown,
-    sampleStoppedBuses: stoppedBuses,
-    sampleMovingBuses: movingBuses
+    stoppedUnder7Kmh,
+    stoppedSeq1Count,
+    stoppedMidRouteCount,
+    suspectStoppedCount: suspectStopped.length,
+    delayBuckets,
+    suspectStoppedBuses: suspectStopped.slice(0, 25)
   };
 }
 
@@ -480,7 +463,9 @@ export default {
     if (url.pathname === "/api/live" || url.pathname === "/api/live/") {
       try {
         if (url.searchParams.get("debug") === "1") {
-          const debugReport = await handleDebugFeed();
+          const minDelayParam = Number(url.searchParams.get("minDelay"));
+          const minDelaySec = Number.isFinite(minDelayParam) && minDelayParam >= 0 ? minDelayParam : 180;
+          const debugReport = await handleDebugFeed(minDelaySec);
           return new Response(JSON.stringify(debugReport, null, 2), {
             headers: {
               "Content-Type": "application/json",
