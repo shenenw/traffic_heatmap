@@ -46,6 +46,56 @@ const timeLabel = document.getElementById("timeLabel");
 const statsLabel = document.getElementById("statsLabel");
 const zoomHint = document.getElementById("zoomHint");
 const fullscreenBtn = document.getElementById("fullscreenBtn");
+const legendPanel = document.getElementById("legendPanel");
+const legendToggle = document.getElementById("legendToggle");
+let activeDeviceType = null;
+
+function detectDeviceType() {
+  const uaMobile =
+    navigator.userAgentData?.mobile === true ||
+    /Android|iPhone|iPod|Windows Phone|Mobile/i.test(navigator.userAgent);
+  const coarsePhoneOrSmallTablet =
+    window.matchMedia("(pointer: coarse)").matches &&
+    Math.min(window.innerWidth, window.innerHeight) <= 820;
+  const narrowWindow = window.innerWidth <= 640;
+
+  return (uaMobile || coarsePhoneOrSmallTablet || narrowWindow) ? "mobile" : "desktop";
+}
+
+function setLegendCollapsed(collapsed) {
+  if (!legendPanel || !legendToggle) return;
+  legendPanel.classList.toggle("is-collapsed", collapsed);
+  legendToggle.setAttribute("aria-expanded", String(!collapsed));
+}
+
+function syncDeviceLayout() {
+  const detected = detectDeviceType();
+  document.body.dataset.device = detected;
+
+  if (detected !== activeDeviceType) {
+    activeDeviceType = detected;
+    // Mobile starts collapsed as a compact pill; laptop/desktop stays open
+    setLegendCollapsed(detected === "mobile");
+  }
+}
+
+syncDeviceLayout();
+window.addEventListener("resize", syncDeviceLayout);
+window.addEventListener("orientationchange", syncDeviceLayout);
+
+if (legendToggle) {
+  legendToggle.addEventListener("click", () => {
+    if (document.body.dataset.device !== "mobile") return;
+    setLegendCollapsed(!legendPanel.classList.contains("is-collapsed"));
+  });
+}
+
+// Auto-collapse legend when zooming or panning on mobile so it stays out of the way
+map.on("zoomstart dragstart", () => {
+  if (document.body.dataset.device === "mobile") {
+    setLegendCollapsed(true);
+  }
+});
 
 function congestionColor(intensity) {
   if (intensity >= 0.9) return "#dc2626";  // Red
