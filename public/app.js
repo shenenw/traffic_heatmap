@@ -1,14 +1,16 @@
 /*
   File: public/app.js
-  Date: December 9, 2026
+  Date: December 11, 2026
   Name: pkd
-  Description: Leaflet map logic for the Edmonton Traffic Heatmap — loads rolling
-               hourly history.json, renders the congestion heatmap, zoomed-in bus
-               markers with speeds/delays, timeline playback, and Full View reset.
+  Description: Live-only Leaflet map logic for the Edmonton Traffic Heatmap —
+               fetches real-time ETS bus congestion directly from /api/live every
+               60 seconds (no history.json dependency), renders heatmap & zoomed-in
+               bus speeds/delays, Full View reset, and adaptive mobile/desktop legend.
 */
 
 const BUS_ZOOM_THRESHOLD = 14;
 const LABEL_ZOOM_THRESHOLD = 15;
+const AUTO_REFRESH_MS = 60 * 1000; // Refresh live traffic every 60 seconds
 
 // Southwest & Northeast corners of the Edmonton metro heatmap area
 const EDMONTON_BOUNDS = [
@@ -36,18 +38,17 @@ const heatLayer = L.heatLayer([], {
 
 const busLayer = L.layerGroup().addTo(map);
 
-let historyData = [];
-let currentIndex = 0;
-let playTimer = null;
+let currentVehicles = [];
 
-const slider = document.getElementById("timeSlider");
-const playBtn = document.getElementById("playBtn");
 const timeLabel = document.getElementById("timeLabel");
 const statsLabel = document.getElementById("statsLabel");
+const refreshBtn = document.getElementById("refreshBtn");
 const zoomHint = document.getElementById("zoomHint");
 const fullscreenBtn = document.getElementById("fullscreenBtn");
 const legendPanel = document.getElementById("legendPanel");
 const legendToggle = document.getElementById("legendToggle");
+
+/* --- Mobile vs. Desktop Device Detection & Adaptive Legend --- */
 let activeDeviceType = null;
 
 function detectDeviceType() {
@@ -74,7 +75,6 @@ function syncDeviceLayout() {
 
   if (detected !== activeDeviceType) {
     activeDeviceType = detected;
-    // Mobile starts collapsed as a compact pill; laptop/desktop stays open
     setLegendCollapsed(detected === "mobile");
   }
 }
@@ -90,13 +90,13 @@ if (legendToggle) {
   });
 }
 
-// Auto-collapse legend when zooming or panning on mobile so it stays out of the way
 map.on("zoomstart dragstart", () => {
   if (document.body.dataset.device === "mobile") {
     setLegendCollapsed(true);
   }
 });
 
+/* --- Map Rendering --- */
 function congestionColor(intensity) {
   if (intensity >= 0.9) return "#dc2626";  // Red
   if (intensity >= 0.5) return "#f97316";  // Orange
@@ -120,13 +120,18 @@ function formatDelay(delaySec) {
 function renderBusMarkers(vehicles) {
   busLayer.clearLayers();
   const zoom = map.getZoom();
+  const isMobile = document.body.dataset.device === "mobile";
 
   if (zoom < BUS_ZOOM_THRESHOLD) {
-    zoomHint.textContent = "Zoom in (level 14+) to inspect individual buses & speeds.";
+    zoomHint.textContent = isMobile
+      ? "Zoom 14+ for individual bus speeds."
+      : "Zoom in (level 14+) to inspect individual buses & speeds.";
     return;
   }
 
-  zoomHint.textContent = "Showing individual buses. Click any dot for details.";
+  zoomHint.textContent = isMobile
+    ? "Tap any bus dot for details."
+    : "Showing individual buses. Click any dot for details.";
   const showPermanentLabels = zoom >= LABEL_ZOOM_THRESHOLD;
 
   vehicles.forEach(([lat, lon, intensity, speed, route, busId, normalSpeed = null, delaySec = null]) => {
@@ -139,7 +144,7 @@ function renderBusMarkers(vehicles) {
       fillOpacity: 0.92
     });
 
-    const normalText = normalSpeed !== null ? `~${normalSpeed} km/h` : "learning…";
+    const normalText = normalSpeed !== null ? `~${normalSpeed} km/h` : "uncalibrated";
     const delayText = formatDelay(delaySec);
 
     if (showPermanentLabels) {
@@ -167,49 +172,52 @@ function renderBusMarkers(vehicles) {
   });
 }
 
-function renderFrame(index) {
-  if (!historyData.length) return;
-  currentIndex = index;
-  const snap = historyData[index];
-  const vehicles = snap.vehicles || [];
+function renderSnapshot(snap) {
+  currentVehicles = snap.vehicles || [];
 
-  const heatPoints = vehicles.map(v => [v[0], v[1], v[2]]);
+  const heatPoints = currentVehicles.map(v => [v[0], v[1], v[2]]);
   heatLayer.setLatLngs(heatPoints);
 
-  timeLabel.textContent = snap.label || snap.hour_key;
-  const avgSpeed = vehicles.length
-    ? (vehicles.reduce((sum, v) => sum + v[3], 0) / vehicles.length).toFixed(1)
+  timeLabel.textContent = snap.label || "Live";
+  const avgSpeed = currentVehicles.length
+    ? (currentVehicles.reduce((sum, v) => sum + v[3], 0) / currentVehicles.length).toFixed(1)
     : "0.0";
-  statsLabel.textContent = `${vehicles.length} buses • avg ${avgSpeed} km/h`;
+  statsLabel.textContent = `${currentVehicles.length} moving buses • avg ${avgSpeed} km/h`;
 
-  renderBusMarkers(vehicles);
+  renderBusMarkers(currentVehicles);
 }
 
-slider.addEventListener("input", (e) => {
-  renderFrame(Number(e.target.value));
-});
-
-playBtn.addEventListener("click", () => {
-  if (playTimer) {
-    clearInterval(playTimer);
-    playTimer = null;
-    playBtn.textContent = "Play";
-    return;
+async function fetchLiveTraffic() {
+  if (refreshBtn) {
+    refreshBtn.disabled = true;
+    refreshBtn.textContent = "Updating…";
   }
-  if (historyData.length <= 1) return;
 
-  playBtn.textContent = "Pause";
-  playTimer = setInterval(() => {
-    const next = (currentIndex + 1) % historyData.length;
-    slider.value = next;
-    renderFrame(next);
-  }, 1200);
-});
+  try {
+    const res = await fetch(`/api/live?t=${Date.now()}`, { cache: "no-store" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const snap = await res.json();
+    if (snap.error) throw new Error(snap.error);
+    renderSnapshot(snap);
+  } catch (err) {
+    console.error("Live traffic fetch failed:", err);
+    if (!currentVehicles.length) {
+      timeLabel.textContent = "Unable to reach live transit feed";
+    }
+  } finally {
+    if (refreshBtn) {
+      refreshBtn.disabled = false;
+      refreshBtn.textContent = "↻ Refresh";
+    }
+  }
+}
+
+if (refreshBtn) {
+  refreshBtn.addEventListener("click", fetchLiveTraffic);
+}
 
 map.on("zoomend", () => {
-  if (historyData.length) {
-    renderBusMarkers(historyData[currentIndex].vehicles || []);
-  }
+  renderBusMarkers(currentVehicles);
 });
 
 fullscreenBtn.addEventListener("click", () => {
@@ -219,23 +227,5 @@ fullscreenBtn.addEventListener("click", () => {
   });
 });
 
-fetch(`history.json?t=${Date.now()}`)
-  .then(res => {
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return res.json();
-  })
-  .then(data => {
-    if (!Array.isArray(data) || !data.length) {
-      timeLabel.textContent = "No historical data yet";
-      return;
-    }
-    historyData = data;
-    slider.max = historyData.length - 1;
-    slider.value = historyData.length - 1;
-    slider.disabled = historyData.length <= 1;
-    renderFrame(historyData.length - 1);
-  })
-  .catch(err => {
-    console.error("Failed to load history.json:", err);
-    timeLabel.textContent = "Failed to load traffic data";
-  });
+fetchLiveTraffic();
+setInterval(fetchLiveTraffic, AUTO_REFRESH_MS);
