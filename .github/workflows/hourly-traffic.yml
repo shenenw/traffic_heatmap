@@ -1,14 +1,14 @@
 # File: .github/workflows/hourly-traffic.yml
 # Date: December 10, 2026
 # Name: pkd
-# Description: GitHub Actions workflow to fetch Edmonton GTFS-RT bus telemetry,
+# Description: GitHub Actions workflow to fetch Edmonton GTFS-RT bus telemetry every 30 minutes,
 #              update the 24-hour rolling history and baseline JSON files, and push to main.
 
 name: Hourly Edmonton Traffic Fetch
 
 on:
   schedule:
-    - cron: '*/15 * * * *'
+    - cron: '7,37 * * * *'
   workflow_dispatch:
 
 permissions:
