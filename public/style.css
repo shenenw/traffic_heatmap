@@ -239,7 +239,7 @@ body[data-device="mobile"] .right-stack {
   right: 10px;
   bottom: auto;
   width: auto;
-  max-width: min(215px, calc(100vw - 64px)); /* Leaves room for left zoom buttons */
+  max-width: min(220px, calc(100vw - 64px)); /* Leaves room for left zoom buttons */
   align-items: flex-end;
   gap: 6px;
 }
@@ -265,7 +265,7 @@ body[data-device="mobile"] .live-dot {
 }
 
 body[data-device="mobile"] .legend {
-  width: 210px;
+  width: 215px;
   max-width: 100%;
   padding: 8px 10px;
   border-radius: 8px;
@@ -273,8 +273,8 @@ body[data-device="mobile"] .legend {
 
 body[data-device="mobile"] .legend-toggle {
   cursor: pointer;
-  gap: 7px;
-  font-size: 12px;
+  gap: 8px;
+  font-size: 12.5px;
   margin-bottom: 6px;
 }
 
@@ -282,21 +282,37 @@ body[data-device="mobile"] .legend-title-full {
   display: none;
 }
 
-body[data-device="mobile"] .legend-title-compact,
-body[data-device="mobile"] .legend-chevron {
+body[data-device="mobile"] .legend-title-compact {
   display: inline-block;
 }
 
 body[data-device="mobile"] .legend-chevron {
-  font-size: 11px;
-  transition: transform 0.15s ease;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: #e2e8f0;
+  font-size: 0; /* Hides the tiny font-dependent Unicode glyph */
+  flex-shrink: 0;
+  transition: transform 0.2s ease, background 0.15s ease;
+}
+
+body[data-device="mobile"] .legend-chevron::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-right: 2.3px solid #0f172a;
+  border-bottom: 2.3px solid #0f172a;
+  transform: translateY(2px) rotate(-135deg); /* Points UP when open */
 }
 
 body[data-device="mobile"] .legend-mini-bar {
   display: inline-block;
   flex: 1;
-  min-width: 38px;
-  height: 6px;
+  min-width: 44px;
+  height: 7px;
   border-radius: 999px;
   background: linear-gradient(to right, blue, lime, orange, red);
 }
@@ -304,7 +320,7 @@ body[data-device="mobile"] .legend-mini-bar {
 /* Collapsed pill state on mobile */
 body[data-device="mobile"] .legend.is-collapsed {
   width: auto;
-  padding: 6px 10px;
+  padding: 5px 8px 5px 11px;
 }
 
 body[data-device="mobile"] .legend.is-collapsed .legend-toggle {
@@ -316,7 +332,7 @@ body[data-device="mobile"] .legend.is-collapsed .legend-body {
 }
 
 body[data-device="mobile"] .legend.is-collapsed .legend-chevron {
-  transform: rotate(-90deg);
+  transform: rotate(180deg); /* Points DOWN when collapsed */
 }
 
 body[data-device="mobile"] .gradient-bar {
