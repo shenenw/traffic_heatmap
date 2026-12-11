@@ -27,21 +27,19 @@ class PbReader {
     this.dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   }
   eof() { return this.p >= this.end; }
-  varint() {
-    let val = 0, shift = 0;
+ varint() {
+    let val = 0n, shift = 0n;
     while (this.p < this.end) {
-      const byte = this.b[this.p++];
-      val += (byte & 0x7f) * (2 ** shift);
-      if ((byte & 0x80) === 0) {
-        if (shift >= 28 && val >= 2147483648) {
-          return val > 4294967295 ? (val % 4294967296) - 4294967296 : val - 4294967296;
-        }
-        return val;
+      const byte = BigInt(this.b[this.p++]);
+      val |= (byte & 0x7fn) << shift;
+      if ((byte & 0x80n) === 0n) {
+        return Number(BigInt.asIntN(32, val));
       }
-      shift += 7;
+      shift += 7n;
     }
-    return val;
+    return Number(BigInt.asIntN(32, val));
   }
+   
   float32() {
     const v = this.dv.getFloat32(this.p, true);
     this.p += 4;
@@ -60,14 +58,19 @@ class PbReader {
     return new TextDecoder().decode(this.b.subarray(s, this.p));
   }
   skip(wireType) {
-    if (wireType === 0) this.varint();
-    else if (wireType === 1) this.p += 8;
-    else if (wireType === 2) this.p += this.varint();
-    else if (wireType === 5) this.p += 4;
-    else throw new Error("Unsupported wire type " + wireType);
+    if (wireType === 0) {
+      this.varint();
+    } else if (wireType === 1) {
+      this.p += 8;
+    } else if (wireType === 2) {
+      const len = this.varint();
+      this.p += len;
+    } else if (wireType === 5) {
+      this.p += 4;
+    } else {
+      throw new Error("Unsupported wire type " + wireType);
+    }
   }
-}
-
 function parseTripDescriptor(r) {
   let tripId = "", routeId = "";
   while (!r.eof()) {
