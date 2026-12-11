@@ -1,18 +1,16 @@
-/*
-  File: public/app.js
-  Date: December 11, 2026
-  Name: pkd
-  Description: Live-only Leaflet map logic for the Edmonton Traffic Heatmap —
-               fetches real-time ETS bus congestion directly from /api/live every
-               60 seconds (no history.json dependency), renders heatmap & zoomed-in
-               bus speeds/delays, Full View reset, and adaptive mobile/desktop legend.
-*/
+/* ==========================================================================
+   File: public/app.js
+   Date: December 11, 2026
+   Name: pkd
+   Description: Edmonton Traffic Heatmap logic — fetches live traffic from
+                /api/live and 24-hour circular history from /api/history.
+   ========================================================================== */
 
 const BUS_ZOOM_THRESHOLD = 14;
 const LABEL_ZOOM_THRESHOLD = 15;
-const AUTO_REFRESH_MS = 60 * 1000; // Refresh live traffic every 60 seconds
+const LIVE_POLL_MS = 60 * 1000;
 
-// Southwest & Northeast corners of the Edmonton metro heatmap area
+// Southwest & Northeast corners of Edmonton metro area
 const EDMONTON_BOUNDS = [
   [53.40, -113.71],
   [53.66, -113.30]
@@ -38,11 +36,28 @@ const heatLayer = L.heatLayer([], {
 
 const busLayer = L.layerGroup().addTo(map);
 
-let currentVehicles = [];
+let currentMode = "live"; // "live" | "history"
+let liveTimer = null;
+let playTimer = null;
 
-const timeLabel = document.getElementById("timeLabel");
-const statsLabel = document.getElementById("statsLabel");
+let liveData = null;
+let historyData = [];
+let currentHistoryIndex = 0;
+
+const tabLive = document.getElementById("tabLive");
+const tabHistory = document.getElementById("tabHistory");
+const liveView = document.getElementById("liveView");
+const historyView = document.getElementById("historyView");
+
+const liveTimeLabel = document.getElementById("liveTimeLabel");
+const liveStatsLabel = document.getElementById("liveStatsLabel");
 const refreshBtn = document.getElementById("refreshBtn");
+
+const historyTimeLabel = document.getElementById("historyTimeLabel");
+const historyStatsLabel = document.getElementById("historyStatsLabel");
+const playBtn = document.getElementById("playBtn");
+const slider = document.getElementById("timeSlider");
+
 const zoomHint = document.getElementById("zoomHint");
 const fullscreenBtn = document.getElementById("fullscreenBtn");
 const legendPanel = document.getElementById("legendPanel");
@@ -96,7 +111,7 @@ map.on("zoomstart dragstart", () => {
   }
 });
 
-/* --- Map Rendering --- */
+/* --- Congestion Formatting & Rendering --- */
 function congestionColor(intensity) {
   if (intensity >= 0.9) return "#dc2626";  // Red
   if (intensity >= 0.5) return "#f97316";  // Orange
@@ -117,8 +132,18 @@ function formatDelay(delaySec) {
   return `${Math.abs(mins)} min early`;
 }
 
-function renderBusMarkers(vehicles) {
+function getActiveVehicles() {
+  if (currentMode === "live") {
+    return liveData ? liveData.vehicles || [] : [];
+  } else {
+    const snap = historyData[currentHistoryIndex];
+    return snap ? snap.vehicles || [] : [];
+  }
+}
+
+function renderBusMarkers() {
   busLayer.clearLayers();
+  const vehicles = getActiveVehicles();
   const zoom = map.getZoom();
   const isMobile = document.body.dataset.device === "mobile";
 
@@ -172,37 +197,45 @@ function renderBusMarkers(vehicles) {
   });
 }
 
-function renderSnapshot(snap) {
-  currentVehicles = snap.vehicles || [];
-
-  const heatPoints = currentVehicles.map(v => [v[0], v[1], v[2]]);
+function renderCurrentState() {
+  const vehicles = getActiveVehicles();
+  const heatPoints = vehicles.map(v => [v[0], v[1], v[2]]);
   heatLayer.setLatLngs(heatPoints);
 
-  timeLabel.textContent = snap.label || "Live";
-  const avgSpeed = currentVehicles.length
-    ? (currentVehicles.reduce((sum, v) => sum + v[3], 0) / currentVehicles.length).toFixed(1)
+  const avgSpeed = vehicles.length
+    ? (vehicles.reduce((sum, v) => sum + v[3], 0) / vehicles.length).toFixed(1)
     : "0.0";
-  statsLabel.textContent = `${currentVehicles.length} moving buses • avg ${avgSpeed} km/h`;
 
-  renderBusMarkers(currentVehicles);
+  if (currentMode === "live") {
+    liveTimeLabel.textContent = liveData ? liveData.label : "Fetching live ETS traffic…";
+    liveStatsLabel.textContent = liveData ? `${vehicles.length} moving buses • avg ${avgSpeed} km/h` : "";
+  } else {
+    const snap = historyData[currentHistoryIndex];
+    if (snap) {
+      historyTimeLabel.textContent = snap.label || snap.slot_key;
+      historyStatsLabel.textContent = `${vehicles.length} buses • avg ${avgSpeed} km/h (Slot ${currentHistoryIndex + 1}/${historyData.length})`;
+    }
+  }
+  renderBusMarkers();
 }
 
+/* --- Live Mode Operations --- */
 async function fetchLiveTraffic() {
   if (refreshBtn) {
     refreshBtn.disabled = true;
     refreshBtn.textContent = "Updating…";
   }
-
   try {
     const res = await fetch(`/api/live?t=${Date.now()}`, { cache: "no-store" });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const snap = await res.json();
     if (snap.error) throw new Error(snap.error);
-    renderSnapshot(snap);
+    liveData = snap;
+    if (currentMode === "live") renderCurrentState();
   } catch (err) {
-    console.error("Live traffic fetch failed:", err);
-    if (!currentVehicles.length) {
-      timeLabel.textContent = "Unable to reach live transit feed";
+    console.error("Live traffic failed:", err);
+    if (currentMode === "live" && !liveData) {
+      liveTimeLabel.textContent = "Unable to reach live transit feed";
     }
   } finally {
     if (refreshBtn) {
@@ -212,12 +245,105 @@ async function fetchLiveTraffic() {
   }
 }
 
-if (refreshBtn) {
-  refreshBtn.addEventListener("click", fetchLiveTraffic);
+function startLivePolling() {
+  stopPlayback();
+  if (!liveTimer) {
+    fetchLiveTraffic();
+    liveTimer = setInterval(fetchLiveTraffic, LIVE_POLL_MS);
+  }
 }
 
+function stopLivePolling() {
+  if (liveTimer) {
+    clearInterval(liveTimer);
+    liveTimer = null;
+  }
+}
+
+/* --- History Mode Operations --- */
+function stopPlayback() {
+  if (playTimer) {
+    clearInterval(playTimer);
+    playTimer = null;
+  }
+  playBtn.textContent = "Play";
+}
+
+async function fetchHistoryData() {
+  historyTimeLabel.textContent = "Loading 24h history…";
+  historyStatsLabel.textContent = "";
+  slider.disabled = true;
+
+  try {
+    const res = await fetch(`/api/history?t=${Date.now()}`, { cache: "no-store" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    if (!Array.isArray(data) || data.length === 0) {
+      historyTimeLabel.textContent = "No 24h history recorded yet";
+      return;
+    }
+    historyData = data;
+    slider.max = historyData.length - 1;
+    slider.disabled = historyData.length <= 1;
+    currentHistoryIndex = historyData.length - 1;
+    slider.value = currentHistoryIndex;
+    renderCurrentState();
+  } catch (err) {
+    console.error("History fetch failed:", err);
+    historyTimeLabel.textContent = "Failed to load historical data";
+  }
+}
+
+playBtn.addEventListener("click", () => {
+  if (playTimer) {
+    stopPlayback();
+    return;
+  }
+  if (historyData.length <= 1) return;
+
+  playBtn.textContent = "Pause";
+  playTimer = setInterval(() => {
+    currentHistoryIndex = (currentHistoryIndex + 1) % historyData.length;
+    slider.value = currentHistoryIndex;
+    renderCurrentState();
+  }, 1300);
+});
+
+slider.addEventListener("input", (e) => {
+  stopPlayback();
+  currentHistoryIndex = Number(e.target.value);
+  renderCurrentState();
+});
+
+/* --- Mode Swapping (Tabs) --- */
+tabLive.addEventListener("click", () => {
+  if (currentMode === "live") return;
+  currentMode = "live";
+  tabLive.classList.add("active");
+  tabHistory.classList.remove("active");
+  liveView.classList.add("active");
+  historyView.classList.remove("active");
+
+  stopPlayback();
+  startLivePolling();
+});
+
+tabHistory.addEventListener("click", () => {
+  if (currentMode === "history") return;
+  currentMode = "history";
+  tabHistory.classList.add("active");
+  tabLive.classList.remove("active");
+  historyView.classList.add("active");
+  liveView.classList.remove("active");
+
+  stopLivePolling();
+  fetchHistoryData();
+});
+
+refreshBtn.addEventListener("click", fetchLiveTraffic);
+
 map.on("zoomend", () => {
-  renderBusMarkers(currentVehicles);
+  renderBusMarkers();
 });
 
 fullscreenBtn.addEventListener("click", () => {
@@ -227,5 +353,5 @@ fullscreenBtn.addEventListener("click", () => {
   });
 });
 
-fetchLiveTraffic();
-setInterval(fetchLiveTraffic, AUTO_REFRESH_MS);
+// Start in Live Mode
+startLivePolling();
