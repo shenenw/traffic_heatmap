@@ -1,75 +1,358 @@
 /* ==========================================================================
    File: src/index.js
-   Description: Cloudflare Worker to serve static assets from ./public/ and
-                handle /api requests for live Edmonton transit data in KV.
+   Date: December 11, 2026
+   Description: Cloudflare Worker that fetches Edmonton GTFS-RT VehiclePositions
+                and TripUpdates directly on /api/live (zero GitHub Actions needed)
+                and serves static frontend assets from ./public/.
    ========================================================================== */
 
+const VEHICLE_URL = "https://gtfs.edmonton.ca/TMGTFSRealTimeWebService/Vehicle/VehiclePositions.pb";
+const TRIP_UPDATE_URL = "https://gtfs.edmonton.ca/TMGTFSRealTimeWebService/TripUpdate/TripUpdates.pb";
+
+let cachedBaseline = null;
+
+/* --- Minimal Protobuf Wire Reader for GTFS-RT (.pb) --- */
+class PbReader {
+  constructor(bytes, start = 0, end = bytes.length) {
+    this.b = bytes;
+    this.p = start;
+    this.end = end;
+    this.dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  }
+
+  eof() {
+    return this.p >= this.end;
+  }
+
+  varint() {
+    let val = 0;
+    let shift = 0;
+    while (this.p < this.end) {
+      const byte = this.b[this.p++];
+      val += (byte & 0x7f) * (2 ** shift);
+      if ((byte & 0x80) === 0) {
+        // Handle negative int32 encoded as 10-byte two's complement varint
+        if (shift >= 28 && val >= 2147483648) {
+          return val > 4294967295 ? (val % 4294967296) - 4294967296 : val - 4294967296;
+        }
+        return val;
+      }
+      shift += 7;
+    }
+    return val;
+  }
+
+  float32() {
+    const v = this.dv.getFloat32(this.p, true);
+    this.p += 4;
+    return v;
+  }
+
+  sub() {
+    const len = this.varint();
+    const s = this.p;
+    this.p = Math.min(this.end, s + len);
+    return new PbReader(this.b, s, this.p);
+  }
+
+  str() {
+    const len = this.varint();
+    const s = this.p;
+    this.p = Math.min(this.end, s + len);
+    return new TextDecoder().decode(this.b.subarray(s, this.p));
+  }
+
+  skip(wireType) {
+    if (wireType === 0) this.varint();
+    else if (wireType === 1) this.p += 8;
+    else if (wireType === 2) {
+      const len = this.varint();
+      this.p += len;
+    } else if (wireType === 5) this.p += 4;
+    else throw new Error("Unsupported wire type " + wireType);
+  }
+}
+
+function parseTripDescriptor(r) {
+  let tripId = "", routeId = "";
+  while (!r.eof()) {
+    const tag = r.varint();
+    const field = tag >>> 3, wire = tag & 7;
+    if (field === 1 && wire === 2) tripId = r.str();
+    else if (field === 5 && wire === 2) routeId = r.str();
+    else r.skip(wire);
+  }
+  return { tripId, routeId };
+}
+
+function parseStopTimeEvent(r) {
+  let delay = null;
+  while (!r.eof()) {
+    const tag = r.varint();
+    const field = tag >>> 3, wire = tag & 7;
+    if (field === 1 && wire === 0) delay = r.varint();
+    else r.skip(wire);
+  }
+  return delay;
+}
+
+function parseStopTimeUpdate(r) {
+  let arrDelay = null, depDelay = null;
+  while (!r.eof()) {
+    const tag = r.varint();
+    const field = tag >>> 3, wire = tag & 7;
+    if (field === 2 && wire === 2) arrDelay = parseStopTimeEvent(r.sub());
+    else if (field === 3 && wire === 2) depDelay = parseStopTimeEvent(r.sub());
+    else r.skip(wire);
+  }
+  return arrDelay !== null ? arrDelay : depDelay;
+}
+
+function parseTripUpdatesFeed(bytes) {
+  const delays = new Map();
+  const root = new PbReader(bytes);
+
+  while (!root.eof()) {
+    const tag = root.varint();
+    const field = tag >>> 3, wire = tag & 7;
+    if (field === 2 && wire === 2) {
+      const ent = root.sub();
+      while (!ent.eof()) {
+        const etag = ent.varint();
+        const ef = etag >>> 3, ew = etag & 7;
+        if (ef === 3 && ew === 2) {
+          const tu = ent.sub();
+          let tripId = "", topDelay = null, firstStuDelay = null;
+          while (!tu.eof()) {
+            const ttag = tu.varint();
+            const tf = ttag >>> 3, tw = ttag & 7;
+            if (tf === 1 && tw === 2) tripId = parseTripDescriptor(tu.sub()).tripId;
+            else if (tf === 2 && tw === 2) {
+              const d = parseStopTimeUpdate(tu.sub());
+              if (firstStuDelay === null && d !== null) firstStuDelay = d;
+            } else if (tf === 5 && tw === 0) topDelay = tu.varint();
+            else tu.skip(tw);
+          }
+          const finalDelay = topDelay !== null ? topDelay : firstStuDelay;
+          if (tripId && finalDelay !== null) delays.set(tripId, finalDelay);
+        } else {
+          ent.skip(ew);
+        }
+      }
+    } else {
+      root.skip(wire);
+    }
+  }
+  return delays;
+}
+
+function parsePosition(r) {
+  let lat = null, lon = null, speedMs = 0;
+  while (!r.eof()) {
+    const tag = r.varint();
+    const field = tag >>> 3, wire = tag & 7;
+    if (field === 1 && wire === 5) lat = r.float32();
+    else if (field === 2 && wire === 5) lon = r.float32();
+    else if (field === 5 && wire === 5) speedMs = r.float32();
+    else r.skip(wire);
+  }
+  return { lat, lon, speedMs };
+}
+
+function parseVehicleDescriptor(r) {
+  let id = "", label = "";
+  while (!r.eof()) {
+    const tag = r.varint();
+    const field = tag >>> 3, wire = tag & 7;
+    if (field === 1 && wire === 2) id = r.str();
+    else if (field === 2 && wire === 2) label = r.str();
+    else r.skip(wire);
+  }
+  return label || id || "Unknown";
+}
+
+function parseVehiclesFeed(bytes) {
+  const list = [];
+  const root = new PbReader(bytes);
+
+  while (!root.eof()) {
+    const tag = root.varint();
+    const field = tag >>> 3, wire = tag & 7;
+    if (field === 2 && wire === 2) {
+      const ent = root.sub();
+      while (!ent.eof()) {
+        const etag = ent.varint();
+        const ef = etag >>> 3, ew = etag & 7;
+        if (ef === 4 && ew === 2) {
+          const vp = ent.sub();
+          let trip = { tripId: "", routeId: "N/A" };
+          let pos = null;
+          let busId = "Unknown";
+          while (!vp.eof()) {
+            const vtag = vp.varint();
+            const vf = vtag >>> 3, vw = vtag & 7;
+            if (vf === 1 && vw === 2) trip = parseTripDescriptor(vp.sub());
+            else if (vf === 2 && vw === 2) pos = parsePosition(vp.sub());
+            else if (vf === 8 && vw === 2) busId = parseVehicleDescriptor(vp.sub());
+            else vp.skip(vw);
+          }
+          if (pos && pos.lat !== null && pos.lon !== null) {
+            list.push({
+              lat: pos.lat,
+              lon: pos.lon,
+              speedMs: pos.speedMs || 0,
+              tripId: trip.tripId || "",
+              routeId: trip.routeId || "N/A",
+              busId
+            });
+          }
+        } else {
+          ent.skip(ew);
+        }
+      }
+    } else {
+      root.skip(wire);
+    }
+  }
+  return list;
+}
+
+function percentile(values, p) {
+  const ordered = [...values].sort((a, b) => a - b);
+  const idx = (ordered.length - 1) * (p / 100);
+  const lo = Math.floor(idx);
+  const hi = Math.ceil(idx);
+  if (lo === hi) return ordered[lo];
+  return ordered[lo] + (ordered[hi] - ordered[lo]) * (idx - lo);
+}
+
+function calculateCongestion(speedKmh, normalSpeed, delaySec) {
+  if (normalSpeed !== null && normalSpeed >= 10.0) {
+    const ratio = speedKmh / normalSpeed;
+    if (ratio < 0.50 || (ratio < 0.65 && delaySec !== null && delaySec >= 180)) return 1.0;
+    if (ratio < 0.75 || (ratio < 0.85 && delaySec !== null && delaySec >= 240)) return 0.6;
+    return 0.2;
+  }
+  if (delaySec !== null) {
+    if ((speedKmh < 20 && delaySec >= 180) || (speedKmh < 30 && delaySec >= 360)) return 1.0;
+    if ((speedKmh < 25 && delaySec >= 60) || (speedKmh < 40 && delaySec >= 180)) return 0.6;
+    return 0.2;
+  }
+  if (speedKmh < 15) return 0.6;
+  if (speedKmh < 35) return 0.4;
+  return 0.2;
+}
+
+async function getBaseline(request, env) {
+  if (cachedBaseline) return cachedBaseline;
+  try {
+    const bUrl = new URL("/baseline.json", request.url);
+    const res = await env.ASSETS.fetch(new Request(bUrl.toString()));
+    if (res.ok) {
+      const data = await res.json();
+      if (data && typeof data === "object" && !Array.isArray(data)) {
+        cachedBaseline = data;
+        return cachedBaseline;
+      }
+    }
+  } catch (_) {}
+  cachedBaseline = {};
+  return cachedBaseline;
+}
+
+function formatEdmontonLabel(date) {
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Edmonton",
+    month: "short",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: true,
+    timeZoneName: "short"
+  }).format(date);
+}
+
+async function handleLiveTraffic(request, env) {
+  const headers = {
+    "User-Agent": "EdmontonTrafficHeatmap/2.0 (+https://github.com/shenenw/traffic_heatmap)",
+    "Accept": "application/x-protobuf, application/octet-stream, */*"
+  };
+
+  const [vehRes, tripRes, baseline] = await Promise.all([
+    fetch(VEHICLE_URL, { headers, cf: { cacheTtl: 20, cacheEverything: true } }),
+    fetch(TRIP_UPDATE_URL, { headers, cf: { cacheTtl: 20, cacheEverything: true } }).catch(() => null),
+    getBaseline(request, env)
+  ]);
+
+  if (!vehRes.ok) {
+    throw new Error(`ETS VehiclePositions returned HTTP ${vehRes.status}`);
+  }
+
+  const vehBytes = new Uint8Array(await vehRes.arrayBuffer());
+  const rawVehicles = parseVehiclesFeed(vehBytes);
+
+  let tripDelays = new Map();
+  if (tripRes && tripRes.ok) {
+    const tripBytes = new Uint8Array(await tripRes.arrayBuffer());
+    tripDelays = parseTripUpdatesFeed(tripBytes);
+  }
+
+  const vehicles = [];
+  for (const v of rawVehicles) {
+    const speedKmh = v.speedMs * 3.6;
+    if (speedKmh > 110 || speedKmh < 7.0) continue;
+
+    const lat = Number(v.lat.toFixed(5));
+    const lon = Number(v.lon.toFixed(5));
+    const cellKey = `${lat.toFixed(3)},${lon.toFixed(3)}`;
+
+    const samples = Array.isArray(baseline[cellKey]) ? baseline[cellKey] : [];
+    const normalSpeed = samples.length >= 5 ? Number(percentile(samples, 80).toFixed(1)) : null;
+    const delaySec = v.tripId && tripDelays.has(v.tripId) ? tripDelays.get(v.tripId) : null;
+    const intensity = calculateCongestion(speedKmh, normalSpeed, delaySec);
+
+    vehicles.push([
+      lat,
+      lon,
+      intensity,
+      Number(speedKmh.toFixed(1)),
+      v.routeId,
+      v.busId,
+      normalSpeed,
+      delaySec
+    ]);
+  }
+
+  const now = new Date();
+  return {
+    label: formatEdmontonLabel(now),
+    timestamp: now.toISOString(),
+    vehicles
+  };
+}
+
 export default {
-  async fetch(request, env, ctx) {
+  async fetch(request, env) {
     const url = new URL(request.url);
 
-    // Handle the /api route (previously functions/api.js)
-    if (url.pathname === "/api" || url.pathname === "/api/") {
-      const kv = env.TRAFFIC_DATA;
-
-      if (!kv) {
-        return new Response(JSON.stringify({ error: "KV database binding missing." }), {
-          status: 500,
-          headers: { "Content-Type": "application/json" }
-        });
-      }
-
+    if (url.pathname === "/api/live" || url.pathname === "/api/live/") {
       try {
-        // 1. Pull existing history from KV (default to empty array if none exists)
-        let history = (await kv.get("recent_bus_records", { type: "json" })) || [];
-
-        // 2. Fetch the fresh real-time bus data from Edmonton open data
-        const liveResponse = await fetch("YOUR_EDMONTON_GTFS_RT_API_URL");
-        if (!liveResponse.ok) {
-          throw new Error(`Upstream API returned ${liveResponse.status}`);
-        }
-        const freshData = await liveResponse.json();
-
-        // Attach a timestamp to the new snapshot
-        freshData.snapshot_time = new Date().toISOString();
-
-        // 3. Add fresh data to the front of the array
-        history.unshift(freshData);
-
-        // 4. Cap the history length at exactly 20 records
-        if (history.length > 20) {
-          history = history.slice(0, 20);
-        }
-
-        // 5. Save the updated rolling list back to the KV database
-        await kv.put("recent_bus_records", JSON.stringify(history));
-
-        // 6. Return the combined data to your website frontend
-        return new Response(JSON.stringify(history), {
+        const snapshot = await handleLiveTraffic(request, env);
+        return new Response(JSON.stringify(snapshot), {
           headers: {
             "Content-Type": "application/json",
+            "Cache-Control": "public, max-age=20",
             "Access-Control-Allow-Origin": "*"
           }
         });
-      } catch (error) {
-        return new Response(JSON.stringify({ error: error.message }), {
-          status: 500,
+      } catch (err) {
+        return new Response(JSON.stringify({ error: err.message }), {
+          status: 502,
           headers: { "Content-Type": "application/json" }
         });
       }
     }
 
-    // Serve public/ static assets; force fresh reads on history.json
-    const response = await env.ASSETS.fetch(request);
-    if (url.pathname.endsWith("/history.json") || url.pathname === "/history.json") {
-      const headers = new Headers(response.headers);
-      headers.set("Cache-Control", "no-store, no-cache, must-revalidate");
-      return new Response(response.body, {
-        status: response.status,
-        statusText: response.statusText,
-        headers
-      });
-    }
-    return response;
+    return env.ASSETS.fetch(request);
   }
 };
