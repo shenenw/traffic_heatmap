@@ -1,10 +1,9 @@
 <!DOCTYPE html>
 <!--
   File: public/index.html
-  Date: December 9, 2026
+  Date: December 11, 2026
   Name: pkd
-  Description: Page structure for the interactive Edmonton live & historical
-               bus traffic congestion heatmap.
+  Description: Page structure for the live Edmonton bus traffic congestion heatmap.
 -->
 <html lang="en">
 <head>
@@ -13,7 +12,7 @@
   <title>Edmonton Traffic Heatmap</title>
 
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css" />
-  <link rel="stylesheet" href="style.css?v=3" />
+  <link rel="stylesheet" href="style.css?v=6" />
 
   <script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
   <script src="https://cdn.jsdelivr.net/gh/python-visualization/folium@main/folium/templates/leaflet_heat.min.js"></script>
@@ -26,24 +25,26 @@
     ⛶ Full View
   </button>
 
-  <!-- Hourly History Slider -->
-  <div class="panel timeline">
-    <div class="timeline-header">
-      <span class="timeline-time" id="timeLabel">Loading history…</span>
-      <span class="timeline-stats" id="statsLabel"></span>
+  <!-- Live Status Bar (bottom-left — replaces historical timeline slider) -->
+  <div class="panel live-status">
+    <div class="live-status-info">
+      <span class="live-badge"><span class="live-dot"></span>LIVE</span>
+      <div class="live-status-text">
+        <span class="live-time" id="timeLabel">Fetching live ETS traffic…</span>
+        <span class="live-stats" id="statsLabel"></span>
+      </div>
     </div>
-    <div class="timeline-controls">
-      <button id="playBtn" type="button">Play</button>
-      <input id="timeSlider" type="range" min="0" max="0" value="0" step="1" disabled />
-    </div>
+    <button id="refreshBtn" type="button" title="Refresh live traffic now">↻ Refresh</button>
   </div>
 
-  <!-- Title Banner + Color Legend Stack (bottom-right) -->
+  <!-- Title Banner + Principle Link + Color Legend Stack (bottom-right) -->
   <div class="right-stack">
     <div class="panel title-banner">
       <h1><span class="live-dot"></span>Edmonton Traffic Heatmap</h1>
-      <p>Live &amp; Hourly Congestion • ETS Bus Telemetry</p>
+      <p>Live Congestion • ETS Bus Telemetry</p>
     </div>
+
+    <a class="principle-link" href="principle.html">Principle of Operation</a>
 
     <div class="panel legend" id="legendPanel">
       <button class="legend-toggle" id="legendToggle" type="button" aria-expanded="true">
@@ -76,7 +77,8 @@
         </div>
       </div>
     </div>
+  </div>
 
-  <script src="app.js?v=2"></script>
+  <script src="app.js?v=6"></script>
 </body>
 </html>
