@@ -45,30 +45,37 @@
       <p>Live &amp; Hourly Congestion • ETS Bus Telemetry</p>
     </div>
 
-    <div class="panel legend">
-      <h4>Traffic Congestion (vs. Normal)</h4>
-      <div class="gradient-bar"></div>
-      <div class="legend-row">
-        <span><span class="swatch" style="background:red;"></span>Heavy Congestion</span>
-        <strong>&lt; 50% normal / late</strong>
-      </div>
-      <div class="legend-row">
-        <span><span class="swatch" style="background:orange;"></span>Slow / Delayed</span>
-        <strong>50–75% normal</strong>
-      </div>
-      <div class="legend-row">
-        <span><span class="swatch" style="background:lime;"></span>Moderate Density</span>
-        <strong>Clustered flow</strong>
-      </div>
-      <div class="legend-row">
-        <span><span class="swatch" style="background:blue;"></span>Normal Flow</span>
-        <strong>75%+ / on time</strong>
-      </div>
-      <div class="legend-note" id="zoomHint">
-        Zoom in (level 14+) to inspect individual buses &amp; speeds.
+    <div class="panel legend" id="legendPanel">
+      <button class="legend-toggle" id="legendToggle" type="button" aria-expanded="true">
+        <span class="legend-title-full">Traffic Congestion (vs. Normal)</span>
+        <span class="legend-title-compact">Legend</span>
+        <span class="legend-mini-bar" aria-hidden="true"></span>
+        <span class="legend-chevron" aria-hidden="true">▾</span>
+      </button>
+
+      <div class="legend-body" id="legendBody">
+        <div class="gradient-bar"></div>
+        <div class="legend-row">
+          <span><span class="swatch" style="background:red;"></span>Heavy Congestion</span>
+          <strong>&lt; 50% normal / late</strong>
+        </div>
+        <div class="legend-row">
+          <span><span class="swatch" style="background:orange;"></span>Slow / Delayed</span>
+          <strong>50–75% normal</strong>
+        </div>
+        <div class="legend-row">
+          <span><span class="swatch" style="background:lime;"></span>Moderate Density</span>
+          <strong>Clustered flow</strong>
+        </div>
+        <div class="legend-row">
+          <span><span class="swatch" style="background:blue;"></span>Normal Flow</span>
+          <strong>75%+ / on time</strong>
+        </div>
+        <div class="legend-note" id="zoomHint">
+          Zoom in (level 14+) to inspect individual buses &amp; speeds.
+        </div>
       </div>
     </div>
-  </div>
 
   <script src="app.js?v=2"></script>
 </body>
