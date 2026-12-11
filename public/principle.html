@@ -1,4 +1,302 @@
 <!DOCTYPE html>
+<!--
+  File: public/principle.html
+  Date: December 11, 2026
+  Name: pkd
+  Description: Plain-language Principle of Operation explaining how the
+               Edmonton Traffic Heatmap collects ETS bus telemetry, separates
+               transit layovers from real congestion, calculates road flow,
+               and stores 24-hour historical snapshots.
+-->
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Principle of Operation — Edmonton Traffic Heatmap</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px 16px 48px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #f1f5f9;
+      color: #1e293b;
+      line-height: 1.65;
+    }
+    .container {
+      max-width: 780px;
+      margin: 0 auto;
+      background: #ffffff;
+      border-radius: 12px;
+      padding: 28px 26px;
+      box-shadow: 0 4px 18px rgba(15, 23, 42, 0.08);
+    }
+    .back-link {
+      display: inline-block;
+      margin-bottom: 18px;
+      padding: 6px 12px;
+      border-radius: 7px;
+      background: #0f172a;
+      color: #ffffff;
+      font-weight: 600;
+      font-size: 13px;
+      text-decoration: none;
+    }
+    .back-link:hover {
+      background: #1e293b;
+      color: #fcd34d;
+    }
+    .doc-tag {
+      display: inline-block;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: #1d4ed8;
+      background: #eff6ff;
+      border: 1px solid #bfdbfe;
+      padding: 3px 9px;
+      border-radius: 999px;
+      margin-bottom: 10px;
+    }
+    h1 {
+      margin: 0 0 6px 0;
+      font-size: 25px;
+      color: #0f172a;
+      line-height: 1.25;
+    }
+    .subtitle {
+      margin: 0 0 24px 0;
+      color: #64748b;
+      font-size: 14px;
+    }
+    h2 {
+      margin: 26px 0 10px 0;
+      font-size: 17px;
+      color: #0f172a;
+      border-bottom: 2px solid #e2e8f0;
+      padding-bottom: 5px;
+    }
+    p {
+      margin: 0 0 12px 0;
+      font-size: 14.5px;
+    }
+    ul {
+      margin: 8px 0 14px 0;
+      padding-left: 20px;
+      font-size: 14.5px;
+    }
+    li {
+      margin-bottom: 8px;
+    }
+    .callout {
+      background: #f8fafc;
+      border-left: 4px solid #2563eb;
+      padding: 12px 14px;
+      border-radius: 0 8px 8px 0;
+      margin: 14px 0;
+      font-size: 14px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 12px 0 16px 0;
+      font-size: 13.5px;
+    }
+    th, td {
+      text-align: left;
+      padding: 9px 10px;
+      border-bottom: 1px solid #e2e8f0;
+      vertical-align: top;
+    }
+    th {
+      background: #f8fafc;
+      color: #0f172a;
+      font-weight: 700;
+    }
+    .dot {
+      display: inline-block;
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      margin-right: 6px;
+      vertical-align: middle;
+    }
+    .footer-note {
+      margin-top: 28px;
+      padding-top: 14px;
+      border-top: 1px solid #e2e8f0;
+      font-size: 12.5px;
+      color: #64748b;
+    }
+    @media (max-width: 600px) {
+      .container { padding: 20px 16px; }
+      h1 { font-size: 21px; }
+      th, td { padding: 7px 6px; font-size: 12.5px; }
+    }
+  </style>
+</head>
+<body>
+  <main class="container">
+    <a class="back-link" href="index.html">← Back to Live Map</a>
+    <div><span class="doc-tag">System Design &amp; Operating Manual</span></div>
+    <h1>Principle of Operation</h1>
+    <p class="subtitle">Edmonton Traffic Heatmap — How Live &amp; 24-Hour Road Congestion Is Measured from ETS Buses</p>
+
+    <h2>1. System Purpose &amp; Architecture</h2>
+    <p>
+      Instead of relying on roadside cameras, radar, or in-pavement loop sensors, this system uses
+      live Edmonton Transit Service (ETS) buses as moving traffic probes. Because buses share city
+      streets with regular vehicles, tracking how fast they move—and whether they fall behind
+      schedule—provides a practical, city-wide view of road flow.
+    </p>
+    <p>
+      The backend runs on a Cloudflare Worker that fetches ETS GTFS-RT binary feeds
+      (<code>VehiclePositions.pb</code> and <code>TripUpdates.pb</code>), filters out non-traffic
+      noise, and scores each active bus in two modes:
+    </p>
+    <ul>
+      <li>
+        <strong>Live Mode:</strong> Your browser polls <code>/api/live</code> automatically every
+        60 seconds, or immediately whenever you click <strong>Refresh</strong>.
+      </li>
+      <li>
+        <strong>24-Hour History Mode:</strong> A scheduled Cron Trigger captures a traffic snapshot
+        every 30 minutes and stores a rolling <strong>48-slot (24-hour)</strong> circular buffer in
+        Cloudflare KV. Switching to the <strong>24h History</strong> tab loads these snapshots from
+        <code>/api/history</code> for timeline scrubbing and animated playback.
+      </li>
+    </ul>
+
+    <h2>2. Separating Traffic Jams from Transit Centers, Stops &amp; Red Lights</h2>
+    <p>
+      At any given moment, roughly half of active buses report speeds under 7 km/h because they are
+      parked at a transit center, boarding passengers, or waiting at a red light. To avoid false red
+      hotspots while still capturing genuine slowdowns, every bus passes through a multi-stage filter:
+    </p>
+    <ul>
+      <li>
+        <strong>GPS Spike Filter (&gt; 110 km/h):</strong> Impossible GPS speed jumps above
+        110 km/h are discarded immediately.
+      </li>
+      <li>
+        <strong>Actively Moving Buses (&ge; 7 km/h):</strong> Buses already rolling at 7 km/h or
+        faster are scored directly using their instantaneous speed.
+      </li>
+      <li>
+        <strong>Layover &amp; Stale-Trip Exclusion (for buses &lt; 7 km/h):</strong> A slow or
+        stopped bus is excluded if the feed marks it <code>STOPPED_AT</code>, if it is at the start
+        of its trip (<code>stopSequence &le; 1</code>, typical of transit-center layovers), or if
+        its reported delay exceeds 30 minutes (typical of stalled, garaged, or stale trips).
+      </li>
+      <li>
+        <strong>Short-Window Movement Check (45 s – 4 min):</strong> For remaining mid-route buses
+        reading &lt; 7 km/h, the Worker compares the bus's current GPS coordinates against its
+        previous position from 45 seconds to 4 minutes earlier:
+        <ul>
+          <li>
+            If the bus moved <strong>less than 50 m</strong> (or has no recent prior sample), it is
+            treated as parked or holding at a terminal and excluded.
+          </li>
+          <li>
+            If the bus moved <strong>50 m or more</strong>, its actual average speed over that
+            window is calculated. A late bus briefly paused at a red light after averaging 25 km/h
+            scores as normal flow, while a bus genuinely crawling at 9 km/h scores as congested. If
+            the recovered average is still under 7 km/h, the bus must also be at least 3 minutes
+            late to confirm congestion.
+          </li>
+        </ul>
+      </li>
+      <li>
+        <strong>Local Area Baselines (~100 m Grid) &amp; Schedule Delay:</strong> Edmonton is
+        divided into roughly 100 m &times; 100 m grid cells. For each cell with at least 5
+        historical speed samples, the 80th-percentile speed serves as that location's normal
+        free-flow speed, paired with live schedule delay from <code>TripUpdates.pb</code>.
+      </li>
+    </ul>
+    <div class="callout">
+      <strong>Practical Example:</strong> A bus moving at 18 km/h on a 60 km/h arterial road is
+      running at 30% of normal speed and flags as <strong>heavy congestion</strong>. The same
+      18 km/h inside a transit center loop or tight downtown turn where buses normally travel
+      ~20 km/h is 90% of normal and registers as <strong>normal flow</strong>.
+    </div>
+
+    <h2>3. How Congestion Is Calculated</h2>
+    <p>
+      Each qualifying bus is assigned a congestion intensity score between <strong>0.2</strong>
+      (normal flow) and <strong>1.0</strong> (heavy congestion) using its effective speed
+      (instantaneous speed if moving, or short-window average speed if recovered from a brief stop):
+    </p>
+    <table>
+      <thead>
+        <tr>
+          <th>Condition</th>
+          <th>Calibrated Area (Known Normal Speed)</th>
+          <th>Uncalibrated Area (Using Schedule Delay)</th>
+          <th>Score &amp; Color</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Heavy Congestion</strong></td>
+          <td>Speed &lt; 50% of normal, <em>or</em> &lt; 65% of normal and &ge; 3 min late</td>
+          <td>Speed &lt; 20 km/h &amp; &ge; 3 min late, <em>or</em> &lt; 30 km/h &amp; &ge; 6 min late</td>
+          <td><span class="dot" style="background:#dc2626;"></span><strong>1.0 (Red)</strong></td>
+        </tr>
+        <tr>
+          <td><strong>Slow / Delayed</strong></td>
+          <td>Speed &lt; 75% of normal, <em>or</em> &lt; 85% of normal and &ge; 4 min late</td>
+          <td>Speed &lt; 25 km/h &amp; &ge; 1 min late, <em>or</em> &lt; 40 km/h &amp; &ge; 3 min late</td>
+          <td><span class="dot" style="background:#f97316;"></span><strong>0.6 (Orange)</strong></td>
+        </tr>
+        <tr>
+          <td><strong>Normal Flow</strong></td>
+          <td>75%+ of normal speed and on time</td>
+          <td>Moving steadily / on time</td>
+          <td><span class="dot" style="background:#2563eb;"></span><strong>0.2 (Blue)</strong></td>
+        </tr>
+      </tbody>
+    </table>
+    <p>
+      If a location has neither a local baseline nor schedule delay data yet, the system falls back
+      to simple speed bands (&lt; 15 km/h scores 0.6, 15–35 km/h scores 0.4, and 35+ km/h scores 0.2).
+    </p>
+
+    <h2>4. Reading the Map &amp; Controls</h2>
+    <ul>
+      <li>
+        <strong>Live &amp; 24h History Tabs:</strong> Use the bottom-left control panel to switch
+        between live 60-second updates and 24-hour historical playback. In History mode, drag the
+        timeline slider to inspect any recorded 30-minute slot or press <strong>Play</strong> to
+        animate traffic trends across the last 24 hours.
+      </li>
+      <li>
+        <strong>Heatmap Layer:</strong> Individual bus scores blend smoothly from
+        <strong>blue</strong> (normal flow) through <strong>lime</strong> (clustered normal flow)
+        and <strong>orange</strong> (slow/delayed) to <strong>red</strong> (heavy congestion).
+      </li>
+      <li>
+        <strong>Bus-Level Inspection (Zoom 14+):</strong> Zooming in to level 14 or higher displays
+        individual bus markers. Click or tap any dot to inspect its route number, bus ID, effective
+        speed, local normal speed, and schedule delay. At zoom 15+, speed tags appear directly above
+        each bus.
+      </li>
+      <li>
+        <strong>Full View &amp; Adaptive Display:</strong> Press <strong>Full View</strong> at the
+        top-right to reset the map to the Edmonton metro area. On phones, the legend automatically
+        collapses into a compact pill whenever you zoom or pan to keep the map unobstructed.
+      </li>
+    </ul>
+
+    <div class="footer-note">
+      Data source: City of Edmonton Open Data / ETS GTFS-RT real-time transit feeds (which may also
+      include connected regional transit vehicles). Because coverage depends on active bus routes,
+      residential streets without transit service and overnight service breaks will show minimal
+      activity.
+    </div>
+  </main>
+</body>
+</html><!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
