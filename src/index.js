@@ -1,6 +1,6 @@
 /* ==========================================================================
    File: src/index.js
-   Date: December 11, 2026
+   Date: December 16, 2026
    Description: Cloudflare Worker that provides live transit congestion,
                 maintains a 48-slot (24-hour) circular buffer in KV via cron,
                 and serves frontend assets from ./public/.
@@ -45,156 +45,220 @@
    ========================================================================== */
 
 const VEHICLE_URLS = [
-  "http://gtfs.edmonton.ca/TMGTFSRealTimeWebService/Vehicle/VehiclePositions.pb",
-  "https://gtfs.edmonton.ca/TMGTFSRealTimeWebService/Vehicle/VehiclePositions.pb"
+  "https://gtfs.edmonton.ca/TMGTFSRealTimeWebService/Vehicle/VehiclePositions.pb",
+  "http://gtfs.edmonton.ca/TMGTFSRealTimeWebService/Vehicle/VehiclePositions.pb"
 ];
 
 const TRIP_UPDATE_URLS = [
-  "http://gtfs.edmonton.ca/TMGTFSRealTimeWebService/TripUpdate/TripUpdates.pb",
-  "https://gtfs.edmonton.ca/TMGTFSRealTimeWebService/TripUpdate/TripUpdates.pb"
+  "https://gtfs.edmonton.ca/TMGTFSRealTimeWebService/TripUpdate/TripUpdates.pb",
+  "http://gtfs.edmonton.ca/TMGTFSRealTimeWebService/TripUpdate/TripUpdates.pb"
 ];
 
 // Tuning constants for station exclusion & short-window movement recovery
 const MIN_MOVING_SPEED_KMH = 7.0;
 const MAX_VALID_SPEED_KMH = 110.0;
-const MAX_STOPPED_DELAY_SEC = 1800;    // Ignore stopped buses > 30 min late (stale/garaged)
+const MAX_STOPPED_DELAY_SEC = 1800;      // Ignore stopped buses > 30 min late (stale/garaged)
 const MIN_CREEP_CONFIRM_DELAY_SEC = 180; // Require 3+ min delay if recovered avg speed < 7 km/h
 const MIN_TRACK_WINDOW_MS = 45 * 1000;   // Minimum 45 s between GPS samples
 const MAX_TRACK_WINDOW_MS = 240 * 1000;  // Maximum 4 min between GPS samples
 const MIN_DISPLACEMENT_METERS = 50;      // < 50 m over 45–240 s = parked / terminal layover
+const MAX_BASELINE_BYTES = 1_500_000;    // Guard against oversized baseline.json exceeding CPU limits
+
+const textDecoder = new TextDecoder();
 
 let cachedBaseline = null;
 
 // In-memory anchor map: busId -> { lat, lon, ts }
 const prevBusPositions = new Map();
 
-/* --- Minimal Protobuf Wire Reader for GTFS-RT (.pb) --- */
+/* --- Fast Zero-Allocation Protobuf Wire Reader for GTFS-RT (.pb) --- */
 class PbReader {
-  constructor(bytes, start = 0, end = bytes.length) {
+  constructor(bytes) {
     this.b = bytes;
-    this.p = start;
-    this.end = end;
+    this.p = 0;
+    this.end = bytes.length;
     this.dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   }
-  eof() {
-    return this.p >= this.end;
-  }
   varint() {
-    let val = 0n, shift = 0n;
-    while (this.p < this.end) {
-      const byte = BigInt(this.b[this.p++]);
-      val |= (byte & 0x7fn) << shift;
-      if ((byte & 0x80n) === 0n) {
-        return Number(BigInt.asIntN(32, val));
+    let val = 0;
+    let shift = 0;
+    const b = this.b;
+    const end = this.end;
+    while (this.p < end) {
+      const byte = b[this.p++];
+      if (shift < 28) {
+        val |= (byte & 0x7f) << shift;
+      } else if (shift === 28) {
+        // Preserve signed 32-bit int32 values (e.g., negative schedule delays encoded as 10-byte varints)
+        val |= (byte & 0x0f) << 28;
       }
-      shift += 7n;
+      if ((byte & 0x80) === 0) return val;
+      shift += 7;
     }
-    return Number(BigInt.asIntN(32, val));
+    return val;
   }
   float32() {
+    if (this.p + 4 > this.end) {
+      this.p = this.end;
+      return 0;
+    }
     const v = this.dv.getFloat32(this.p, true);
     this.p += 4;
     return v;
   }
-  sub() {
-    const len = this.varint();
-    const s = this.p;
-    this.p = Math.min(this.end, s + len);
-    return new PbReader(this.b, s, this.p);
-  }
   str() {
     const len = this.varint();
     const s = this.p;
-    this.p = Math.min(this.end, s + len);
-    return new TextDecoder().decode(this.b.subarray(s, this.p));
+    const e = Math.min(this.end, s + Math.max(0, len));
+    this.p = e;
+    return textDecoder.decode(this.b.subarray(s, e));
   }
   skip(wireType) {
     if (wireType === 0) {
-      this.varint();
+      while (this.p < this.end && (this.b[this.p++] & 0x80) !== 0) {}
     } else if (wireType === 1) {
-      this.p += 8;
+      this.p = Math.min(this.end, this.p + 8);
     } else if (wireType === 2) {
       const len = this.varint();
-      this.p = Math.min(this.end, this.p + len);
+      this.p = Math.min(this.end, this.p + Math.max(0, len));
     } else if (wireType === 5) {
-      this.p += 4;
+      this.p = Math.min(this.end, this.p + 4);
     } else {
       throw new Error("Unsupported wire type " + wireType);
     }
   }
 }
 
-function parseTripDescriptor(r) {
-  let tripId = "", routeId = "";
-  while (!r.eof()) {
+function parseTripDescriptor(r, end) {
+  let tripId = "", routeId = "N/A";
+  while (r.p < end) {
     const tag = r.varint();
     const field = tag >>> 3, wire = tag & 7;
     if (field === 1 && wire === 2) tripId = r.str();
-    else if (field === 5 && wire === 2) routeId = r.str();
+    else if (field === 5 && wire === 2) routeId = r.str() || "N/A";
     else r.skip(wire);
   }
+  r.p = end;
   return { tripId, routeId };
 }
 
-function parseStopTimeEvent(r) {
-  let delay = null;
-  while (!r.eof()) {
+function parseTripIdOnly(r, end) {
+  let tripId = "";
+  while (r.p < end) {
     const tag = r.varint();
     const field = tag >>> 3, wire = tag & 7;
-    if (field === 1 && wire === 0) delay = r.varint();
-    else r.skip(wire);
+    if (field === 1 && wire === 2) {
+      tripId = r.str();
+      r.p = end;
+      return tripId;
+    }
+    r.skip(wire);
   }
+  r.p = end;
+  return tripId;
+}
+
+function parseStopTimeEvent(r, end) {
+  let delay = null;
+  while (r.p < end) {
+    const tag = r.varint();
+    const field = tag >>> 3, wire = tag & 7;
+    if (field === 1 && wire === 0) {
+      delay = r.varint();
+      r.p = end;
+      return delay;
+    }
+    r.skip(wire);
+  }
+  r.p = end;
   return delay;
 }
 
-function parseStopTimeUpdate(r) {
+function parseStopTimeUpdate(r, end) {
   let arrDelay = null, depDelay = null;
-  while (!r.eof()) {
+  while (r.p < end) {
     const tag = r.varint();
     const field = tag >>> 3, wire = tag & 7;
-    if (field === 2 && wire === 2) arrDelay = parseStopTimeEvent(r.sub());
-    else if (field === 3 && wire === 2) depDelay = parseStopTimeEvent(r.sub());
-    else r.skip(wire);
+    if (field === 2 && wire === 2) {
+      const subEnd = Math.min(end, r.varint() + r.p);
+      arrDelay = parseStopTimeEvent(r, subEnd);
+      if (arrDelay !== null) {
+        r.p = end;
+        return arrDelay;
+      }
+    } else if (field === 3 && wire === 2) {
+      const subEnd = Math.min(end, r.varint() + r.p);
+      depDelay = parseStopTimeEvent(r, subEnd);
+    } else {
+      r.skip(wire);
+    }
   }
+  r.p = end;
   return arrDelay !== null ? arrDelay : depDelay;
 }
 
-function parseTripUpdatesFeed(bytes) {
+function parseTripUpdatesFeed(bytes, neededTripIds) {
   const delays = new Map();
-  const root = new PbReader(bytes);
-  while (!root.eof()) {
-    const tag = root.varint();
+  if (neededTripIds && neededTripIds.size === 0) return delays;
+
+  const r = new PbReader(bytes);
+  while (r.p < r.end) {
+    const tag = r.varint();
     const field = tag >>> 3, wire = tag & 7;
     if (field === 2 && wire === 2) {
-      const ent = root.sub();
-      while (!ent.eof()) {
-        const etag = ent.varint();
+      const entEnd = Math.min(r.end, r.varint() + r.p);
+      while (r.p < entEnd) {
+        const etag = r.varint();
         const ef = etag >>> 3, ew = etag & 7;
         if (ef === 3 && ew === 2) {
-          const tu = ent.sub();
+          const tuEnd = Math.min(entEnd, r.varint() + r.p);
           let tripId = "", topDelay = null, firstStuDelay = null;
-          while (!tu.eof()) {
-            const ttag = tu.varint();
+          let skipEntity = false;
+
+          while (r.p < tuEnd) {
+            const ttag = r.varint();
             const tf = ttag >>> 3, tw = ttag & 7;
-            if (tf === 1 && tw === 2) tripId = parseTripDescriptor(tu.sub()).tripId;
-            else if (tf === 2 && tw === 2) {
-              const d = parseStopTimeUpdate(tu.sub());
-              if (firstStuDelay === null && d !== null) firstStuDelay = d;
-            } else if (tf === 5 && tw === 0) topDelay = tu.varint();
-            else tu.skip(tw);
+            if (tf === 1 && tw === 2) {
+              const tdEnd = Math.min(tuEnd, r.varint() + r.p);
+              tripId = parseTripIdOnly(r, tdEnd);
+              if (!tripId || (neededTripIds && !neededTripIds.has(tripId))) {
+                skipEntity = true;
+                r.p = tuEnd;
+                break;
+              }
+            } else if (tf === 2 && tw === 2) {
+              if (firstStuDelay === null) {
+                const stuEnd = Math.min(tuEnd, r.varint() + r.p);
+                firstStuDelay = parseStopTimeUpdate(r, stuEnd);
+              } else {
+                r.skip(2); // Skip remaining stop_time_update messages once first delay is captured
+              }
+            } else if (tf === 5 && tw === 0) {
+              topDelay = r.varint();
+            } else {
+              r.skip(tw);
+            }
           }
-          const finalDelay = topDelay !== null ? topDelay : firstStuDelay;
-          if (tripId && finalDelay !== null) delays.set(tripId, finalDelay);
-        } else ent.skip(ew);
+          r.p = tuEnd;
+          if (!skipEntity && tripId) {
+            const finalDelay = topDelay !== null ? topDelay : firstStuDelay;
+            if (finalDelay !== null) delays.set(tripId, finalDelay);
+          }
+        } else {
+          r.skip(ew);
+        }
       }
-    } else root.skip(wire);
+      r.p = entEnd;
+    } else {
+      r.skip(wire);
+    }
   }
   return delays;
 }
 
-function parsePosition(r) {
+function parsePosition(r, end) {
   let lat = null, lon = null, speedMs = 0;
-  while (!r.eof()) {
+  while (r.p < end) {
     const tag = r.varint();
     const field = tag >>> 3, wire = tag & 7;
     if (field === 1 && wire === 5) lat = r.float32();
@@ -202,49 +266,62 @@ function parsePosition(r) {
     else if (field === 5 && wire === 5) speedMs = r.float32();
     else r.skip(wire);
   }
+  r.p = end;
   return { lat, lon, speedMs };
 }
 
-function parseVehicleDescriptor(r) {
+function parseVehicleDescriptor(r, end) {
   let id = "", label = "";
-  while (!r.eof()) {
+  while (r.p < end) {
     const tag = r.varint();
     const field = tag >>> 3, wire = tag & 7;
     if (field === 1 && wire === 2) id = r.str();
     else if (field === 2 && wire === 2) label = r.str();
     else r.skip(wire);
   }
+  r.p = end;
   return label || id || "Unknown";
 }
 
 function parseVehiclesFeed(bytes) {
   const list = [];
-  const root = new PbReader(bytes);
-  while (!root.eof()) {
-    const tag = root.varint();
+  const r = new PbReader(bytes);
+  while (r.p < r.end) {
+    const tag = r.varint();
     const field = tag >>> 3, wire = tag & 7;
     if (field === 2 && wire === 2) {
-      const ent = root.sub();
-      while (!ent.eof()) {
-        const etag = ent.varint();
+      const entEnd = Math.min(r.end, r.varint() + r.p);
+      while (r.p < entEnd) {
+        const etag = r.varint();
         const ef = etag >>> 3, ew = etag & 7;
         if (ef === 4 && ew === 2) {
-          const vp = ent.sub();
+          const vpEnd = Math.min(entEnd, r.varint() + r.p);
           let trip = { tripId: "", routeId: "N/A" };
           let pos = null, busId = "Unknown";
           let currentStopSequence = null;
           let currentStatus = null;
 
-          while (!vp.eof()) {
-            const vtag = vp.varint();
+          while (r.p < vpEnd) {
+            const vtag = r.varint();
             const vf = vtag >>> 3, vw = vtag & 7;
-            if (vf === 1 && vw === 2) trip = parseTripDescriptor(vp.sub());
-            else if (vf === 2 && vw === 2) pos = parsePosition(vp.sub());
-            else if (vf === 3 && vw === 0) currentStopSequence = vp.varint();
-            else if (vf === 4 && vw === 0) currentStatus = vp.varint();
-            else if (vf === 8 && vw === 2) busId = parseVehicleDescriptor(vp.sub());
-            else vp.skip(vw);
+            if (vf === 1 && vw === 2) {
+              const subEnd = Math.min(vpEnd, r.varint() + r.p);
+              trip = parseTripDescriptor(r, subEnd);
+            } else if (vf === 2 && vw === 2) {
+              const subEnd = Math.min(vpEnd, r.varint() + r.p);
+              pos = parsePosition(r, subEnd);
+            } else if (vf === 3 && vw === 0) {
+              currentStopSequence = r.varint();
+            } else if (vf === 4 && vw === 0) {
+              currentStatus = r.varint();
+            } else if (vf === 8 && vw === 2) {
+              const subEnd = Math.min(vpEnd, r.varint() + r.p);
+              busId = parseVehicleDescriptor(r, subEnd);
+            } else {
+              r.skip(vw);
+            }
           }
+          r.p = vpEnd;
           if (pos && pos.lat !== null && pos.lon !== null) {
             list.push({
               lat: pos.lat,
@@ -257,9 +334,14 @@ function parseVehiclesFeed(bytes) {
               currentStatus
             });
           }
-        } else ent.skip(ew);
+        } else {
+          r.skip(ew);
+        }
       }
-    } else root.skip(wire);
+      r.p = entEnd;
+    } else {
+      r.skip(wire);
+    }
   }
   return list;
 }
@@ -277,7 +359,7 @@ function haversineMeters(lat1, lon1, lat2, lon2) {
 }
 
 function percentile(values, p) {
-  const ordered = [...values].sort((a, b) => a - b);
+  const ordered = values.slice().sort((a, b) => a - b);
   const idx = (ordered.length - 1) * (p / 100);
   const lo = Math.floor(idx);
   const hi = Math.ceil(idx);
@@ -366,7 +448,11 @@ async function fetchFeedBytes(urls, headers) {
   let lastError = "Fetch error";
   for (const url of urls) {
     try {
-      const res = await fetch(url, { headers });
+      const res = await fetch(url, {
+        headers,
+        redirect: "follow",
+        signal: AbortSignal.timeout(8000)
+      });
       if (res.ok) return new Uint8Array(await res.arrayBuffer());
       lastError = `${url} HTTP ${res.status}`;
     } catch (err) {
@@ -378,18 +464,38 @@ async function fetchFeedBytes(urls, headers) {
 
 async function getBaseline(request, env) {
   if (cachedBaseline) return cachedBaseline;
-  try {
-    const bUrl = new URL("/baseline.json", request.url);
-    const res = await env.ASSETS.fetch(new Request(bUrl.toString()));
-    if (res.ok) {
-      const data = await res.json();
-      if (data && typeof data === "object" && !Array.isArray(data)) {
-        cachedBaseline = data;
-        return cachedBaseline;
+  const p80Map = Object.create(null);
+
+  if (env && env.ASSETS) {
+    try {
+      const bUrl = new URL("/baseline.json", request.url);
+      const res = await env.ASSETS.fetch(new Request(bUrl.toString()));
+      if (res.ok) {
+        const buf = await res.arrayBuffer();
+        if (buf.byteLength <= MAX_BASELINE_BYTES) {
+          const data = JSON.parse(textDecoder.decode(buf));
+          if (data && typeof data === "object" && !Array.isArray(data)) {
+            for (const key in data) {
+              const val = data[key];
+              if (typeof val === "number") {
+                p80Map[key] = Number(val.toFixed(1));
+              } else if (Array.isArray(val) && val.length >= 5) {
+                p80Map[key] = Number(percentile(val, 80).toFixed(1));
+              }
+            }
+          }
+        } else {
+          console.warn(
+            `baseline.json is ${(buf.byteLength / 1048576).toFixed(2)} MB (>1.5 MB limit); falling back to delay scoring`
+          );
+        }
       }
+    } catch (err) {
+      console.warn("Baseline load skipped:", err.message);
     }
-  } catch (_) {}
-  cachedBaseline = {};
+  }
+
+  cachedBaseline = p80Map;
   return cachedBaseline;
 }
 
@@ -407,7 +513,7 @@ function formatEdmontonLabel(date) {
 
 async function handleLiveTraffic(request, env) {
   const headers = {
-    "User-Agent": "EdmontonTrafficHeatmap/2.0 (+https://github.com/shenenw/traffic_heatmap)",
+    "User-Agent": "Mozilla/5.0 (compatible; EdmontonTrafficHeatmap/2.0)",
     "Accept": "application/x-protobuf, application/octet-stream, */*"
   };
 
@@ -418,14 +524,23 @@ async function handleLiveTraffic(request, env) {
   ]);
 
   const rawVehicles = parseVehiclesFeed(vehBytes);
-  const tripDelays = tripBytes ? parseTripUpdatesFeed(tripBytes) : new Map();
+
+  // Only decode TripUpdates for tripIds currently operated by active vehicles
+  const neededTripIds = new Set();
+  for (let i = 0; i < rawVehicles.length; i++) {
+    const tid = rawVehicles[i].tripId;
+    if (tid) neededTripIds.add(tid);
+  }
+
+  const tripDelays = tripBytes ? parseTripUpdatesFeed(tripBytes, neededTripIds) : new Map();
 
   const now = new Date();
   const nowMs = now.getTime();
   prunePositionCache(nowMs);
 
   const vehicles = [];
-  for (const v of rawVehicles) {
+  for (let i = 0; i < rawVehicles.length; i++) {
+    const v = rawVehicles[i];
     const delaySec = v.tripId && tripDelays.has(v.tripId) ? tripDelays.get(v.tripId) : null;
     const effectiveSpeedKmh = resolveEffectiveSpeed(v, delaySec, nowMs);
     if (effectiveSpeedKmh === null) continue;
@@ -434,8 +549,7 @@ async function handleLiveTraffic(request, env) {
     const lon = Number(v.lon.toFixed(5));
     const cellKey = `${lat.toFixed(3)},${lon.toFixed(3)}`;
 
-    const samples = Array.isArray(baseline[cellKey]) ? baseline[cellKey] : [];
-    const normalSpeed = samples.length >= 5 ? Number(percentile(samples, 80).toFixed(1)) : null;
+    const normalSpeed = baseline[cellKey] ?? null;
     const intensity = calculateCongestion(effectiveSpeedKmh, normalSpeed, delaySec);
 
     vehicles.push([
@@ -452,11 +566,18 @@ async function handleLiveTraffic(request, env) {
 
   const edmFormatter = new Intl.DateTimeFormat("en-US", {
     timeZone: "America/Edmonton",
-    year: "numeric", month: "2-digit", day: "2-digit",
-    hour: "2-digit", minute: "2-digit", hour12: false
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false
   });
   const parts = edmFormatter.formatToParts(now);
-  const p = {}; parts.forEach(x => p[x.type] = x.value);
+  const p = {};
+  for (let i = 0; i < parts.length; i++) {
+    p[parts[i].type] = parts[i].value;
+  }
   const slotKey = `${p.year}-${p.month}-${p.day} ${p.hour}:${Number(p.minute) >= 30 ? "30" : "00"}`;
 
   return {
@@ -482,7 +603,7 @@ async function updateHistoryBuffer(env) {
     if (!Array.isArray(history)) history = [];
 
     // Replace current 30-min slot if exists, otherwise append
-    history = history.filter(s => s.slot_key !== snapshot.slot_key);
+    history = history.filter((s) => s.slot_key !== snapshot.slot_key);
     history.push(snapshot);
     history.sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
 
@@ -503,23 +624,38 @@ export default {
     ctx.waitUntil(updateHistoryBuffer(env));
   },
 
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
     if (url.pathname === "/api/live" || url.pathname === "/api/live/") {
       try {
+        // Short 15-second edge cache keyed by canonical pathname (ignores ?t=... cache-buster)
+        // so simultaneous visitors share one protobuf parse instead of burning CPU per hit.
+        const cache = caches.default;
+        const cacheKey = new Request(new URL("/api/live", url.origin).toString(), { method: "GET" });
+        const cachedRes = await cache.match(cacheKey);
+        if (cachedRes) return cachedRes;
+
         const snapshot = await handleLiveTraffic(request, env);
-        return new Response(JSON.stringify(snapshot), {
+        const response = new Response(JSON.stringify(snapshot), {
           headers: {
             "Content-Type": "application/json",
-            "Cache-Control": "public, max-age=20",
+            "Cache-Control": "public, max-age=15",
             "Access-Control-Allow-Origin": "*"
           }
         });
+
+        if (ctx && typeof ctx.waitUntil === "function") {
+          ctx.waitUntil(cache.put(cacheKey, response.clone()));
+        }
+        return response;
       } catch (err) {
         return new Response(JSON.stringify({ error: err.message }), {
           status: 502,
-          headers: { "Content-Type": "application/json" }
+          headers: {
+            "Content-Type": "application/json",
+            "Access-Control-Allow-Origin": "*"
+          }
         });
       }
     }
