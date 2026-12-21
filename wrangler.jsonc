@@ -17,41 +17,4 @@
   "triggers": {
     "crons": ["*/30 * * * *"]
   }
-}{
-  "$schema": "./node_modules/wrangler/config-schema.json",
-  "name": "traffic-heatmap",
-  "compatibility_date": "2026-12-09",
-  "main": "src/index.js",
-  "assets": {
-    "directory": "./public/",
-    "binding": "ASSETS",
-    "run_worker_first": ["/api/*"]
-  },
-  "kv_namespaces": [
-    {
-      "binding": "TRAFFIC_DATA",
-      "id": "e4f4aa5f31424d80b9147eb221076a78"
-    }
-  ],
-  "triggers": {
-    "crons": ["*/30 * * * *"]
-  }
-}{
-  "$schema": "./node_modules/wrangler/config-schema.json",
-  "name": "traffic-heatmap",
-  "compatibility_date": "2026-12-09",
-  "main": "src/index.js",
-  "assets": {
-    "directory": "./public/",
-    "binding": "ASSETS"
-  },
-  "kv_namespaces": [
-    {
-      "binding": "TRAFFIC_DATA",
-      "id": "e4f4aa5f31424d80b9147eb221076a78"
-    }
-  ],
-  "triggers": {
-    "crons": ["*/30 * * * *"]
-  }
 }
