@@ -1,20 +1,71 @@
 /* ==========================================================================
    File: public/app.js
-   Date: December 11, 2026
+   Date: December 21, 2026
    Name: pkd
    Description: Edmonton Traffic Heatmap logic — fetches live traffic from
-                /api/live and 24-hour circular history from /api/history.
+                /api/live and 24-hour circular history from /api/history,
+                with weighted area hover previews and click-to-zoom.
    ========================================================================== */
 
 const BUS_ZOOM_THRESHOLD = 14;
 const LABEL_ZOOM_THRESHOLD = 15;
 const LIVE_POLL_MS = 60 * 1000;
+const HOVER_RADIUS_PX = 26; // Matches heatmap visual radius + blur
 
 // Southwest & Northeast corners of Edmonton metro area
 const EDMONTON_BOUNDS = [
   [53.40, -113.71],
   [53.66, -113.30]
 ];
+
+/* --- Self-contained styling for Area Hover Summary Tooltip --- */
+(function injectHoverStyles() {
+  const style = document.createElement("style");
+  style.textContent = `
+    .leaflet-tooltip.area-hover-tooltip {
+      background: rgba(15, 23, 42, 0.94);
+      color: #f8fafc;
+      border: 1px solid rgba(148, 163, 184, 0.28);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 12px;
+      line-height: 1.4;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.32);
+      pointer-events: none;
+      white-space: nowrap;
+    }
+    .leaflet-tooltip.area-hover-tooltip::before {
+      border-top-color: rgba(15, 23, 42, 0.94);
+    }
+    .area-tip-head {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-weight: 700;
+      margin-bottom: 3px;
+    }
+    .area-tip-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      display: inline-block;
+      border: 1px solid rgba(255, 255, 255, 0.8);
+      flex-shrink: 0;
+    }
+    .area-tip-meta {
+      color: #cbd5e1;
+      font-size: 11.5px;
+    }
+    .area-tip-hint {
+      color: #94a3b8;
+      font-size: 11px;
+      margin-top: 3px;
+      border-top: 1px solid rgba(148, 163, 184, 0.18);
+      padding-top: 3px;
+    }
+  `;
+  document.head.appendChild(style);
+})();
 
 const map = L.map("map", {
   center: [53.5461, -113.4938],
@@ -27,11 +78,17 @@ L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
 }).addTo(map);
 
 const heatLayer = L.heatLayer([], {
-  minOpacity: 0.45,
-  maxZoom: 13,
+  minOpacity: 0.4,
+  maxZoom: 15,
+  max: 1.0,
   radius: 15,
-  blur: 10,
-  gradient: { 0.2: "blue", 0.4: "lime", 0.6: "orange", 1.0: "red" }
+  blur: 11,
+  gradient: {
+    0.12: "#2563eb", // Blue: Normal single-bus flow
+    0.45: "#22c55e", // Green: Busy corridor (multiple normal buses)
+    0.72: "#f97316", // Orange: Slow / delayed traffic
+    0.95: "#dc2626"  // Red: Heavy congestion
+  }
 }).addTo(map);
 
 const busLayer = L.layerGroup().addTo(map);
@@ -91,36 +148,25 @@ function syncDeviceLayout() {
   if (detected !== activeDeviceType) {
     activeDeviceType = detected;
     setLegendCollapsed(detected === "mobile");
+    if (detected === "mobile") hideAreaTooltip();
   }
 }
 
-syncDeviceLayout();
-window.addEventListener("resize", syncDeviceLayout);
-window.addEventListener("orientationchange", syncDeviceLayout);
-
-if (legendToggle) {
-  legendToggle.addEventListener("click", () => {
-    if (document.body.dataset.device !== "mobile") return;
-    setLegendCollapsed(!legendPanel.classList.contains("is-collapsed"));
-  });
+/* --- Congestion Formatting & Normalization --- */
+function normalizeWeight(intensity) {
+  // Map legacy 0.20 normal weights in older 24h KV slots to 0.12
+  return intensity <= 0.25 ? 0.12 : intensity;
 }
 
-map.on("zoomstart dragstart", () => {
-  if (document.body.dataset.device === "mobile") {
-    setLegendCollapsed(true);
-  }
-});
-
-/* --- Congestion Formatting & Rendering --- */
 function congestionColor(intensity) {
-  if (intensity >= 0.9) return "#dc2626";  // Red
-  if (intensity >= 0.5) return "#f97316";  // Orange
+  if (intensity >= 0.85) return "#dc2626"; // Red
+  if (intensity >= 0.50) return "#f97316"; // Orange
   return "#2563eb";                        // Blue
 }
 
 function congestionStatus(intensity) {
-  if (intensity >= 0.9) return "Heavy congestion";
-  if (intensity >= 0.5) return "Slow / delayed";
+  if (intensity >= 0.85) return "Heavy congestion";
+  if (intensity >= 0.50) return "Slow / delayed";
   return "Normal flow";
 }
 
@@ -141,6 +187,210 @@ function getActiveVehicles() {
   }
 }
 
+/* --- Weighted Area Hover Preview & Click-to-Zoom (Zoom < 14) --- */
+const areaTooltip = L.tooltip({
+  sticky: false,
+  interactive: false,
+  direction: "top",
+  offset: [0, -12],
+  opacity: 1,
+  className: "area-hover-tooltip"
+});
+
+let isAreaTooltipOpen = false;
+let hoverRafId = null;
+let pendingMouseEvent = null;
+
+function hideAreaTooltip() {
+  if (isAreaTooltipOpen) {
+    map.removeLayer(areaTooltip);
+    isAreaTooltipOpen = false;
+  }
+  map.getContainer().style.cursor = "";
+}
+
+function computeNearbySummary(latlng, containerPoint) {
+  const vehicles = getActiveVehicles();
+  if (!vehicles.length) return null;
+
+  const edgeLatLng = map.containerPointToLatLng([
+    containerPoint.x + HOVER_RADIUS_PX,
+    containerPoint.y - HOVER_RADIUS_PX
+  ]);
+  const degPerPxLat = Math.abs(edgeLatLng.lat - latlng.lat) / HOVER_RADIUS_PX;
+  const degPerPxLon = Math.abs(edgeLatLng.lng - latlng.lng) / HOVER_RADIUS_PX;
+  if (degPerPxLat === 0 || degPerPxLon === 0) return null;
+
+  const maxDistSq = HOVER_RADIUS_PX * HOVER_RADIUS_PX;
+
+  let count = 0;
+  let delayedCount = 0;
+  let wSum = 0;
+  let weightedIntensitySum = 0;
+  let weightedSpeedSum = 0;
+  let centerLatSum = 0;
+  let centerLonSum = 0;
+
+  let normalWSum = 0;
+  let weightedNormalSum = 0;
+
+  let delayWSum = 0;
+  let weightedDelaySum = 0;
+
+  for (let i = 0; i < vehicles.length; i++) {
+    const v = vehicles[i];
+    const dy = (v[0] - latlng.lat) / degPerPxLat;
+    if (Math.abs(dy) > HOVER_RADIUS_PX) continue;
+    const dx = (v[1] - latlng.lng) / degPerPxLon;
+    if (Math.abs(dx) > HOVER_RADIUS_PX) continue;
+
+    const distSq = dx * dx + dy * dy;
+    if (distSq > maxDistSq) continue;
+
+    const dist = Math.sqrt(distSq);
+    // Proximity kernel: closer buses under cursor carry higher weight
+    const proxWeight = Math.max(0.15, 1 - dist / HOVER_RADIUS_PX);
+    const busIntensity = normalizeWeight(v[2]);
+    const speed = v[3];
+    const normalSpeed = v[6];
+    const delaySec = v[7];
+
+    count++;
+    if (busIntensity >= 0.50) delayedCount++;
+
+    wSum += proxWeight;
+    weightedIntensitySum += proxWeight * busIntensity;
+    weightedSpeedSum += proxWeight * speed;
+    centerLatSum += proxWeight * v[0];
+    centerLonSum += proxWeight * v[1];
+
+    if (normalSpeed !== null && normalSpeed !== undefined) {
+      normalWSum += proxWeight;
+      weightedNormalSum += proxWeight * normalSpeed;
+    }
+    if (delaySec !== null && delaySec !== undefined) {
+      delayWSum += proxWeight;
+      weightedDelaySum += proxWeight * delaySec;
+    }
+  }
+
+  if (count === 0 || wSum === 0) return null;
+
+  const avgWeight = weightedIntensitySum / wSum;
+  const avgSpeed = weightedSpeedSum / wSum;
+  const avgNormal = normalWSum > 0 ? weightedNormalSum / normalWSum : null;
+  const avgDelaySec = delayWSum > 0 ? weightedDelaySum / delayWSum : null;
+
+  let statusLabel = "Normal flow";
+  let badgeColor = "#3b82f6";
+  if (avgWeight >= 0.80) {
+    statusLabel = "Heavy congestion";
+    badgeColor = "#dc2626";
+  } else if (avgWeight >= 0.42) {
+    statusLabel = "Slow / delayed";
+    badgeColor = "#f97316";
+  } else if (count >= 3 && delayedCount === 0) {
+    statusLabel = "Busy corridor (Normal flow)";
+    badgeColor = "#22c55e";
+  }
+
+  return {
+    count,
+    delayedCount,
+    avgWeight,
+    avgSpeed,
+    avgNormal,
+    avgDelaySec,
+    statusLabel,
+    badgeColor,
+    centerLatLng: [centerLatSum / wSum, centerLonSum / wSum]
+  };
+}
+
+function updateAreaHover(e) {
+  if (
+    document.body.dataset.device === "mobile" ||
+    map.getZoom() >= BUS_ZOOM_THRESHOLD
+  ) {
+    hideAreaTooltip();
+    return;
+  }
+
+  const summary = computeNearbySummary(e.latlng, e.containerPoint);
+  if (!summary) {
+    hideAreaTooltip();
+    return;
+  }
+
+  const normalPart = summary.avgNormal !== null
+    ? ` (Road normal ~${Math.round(summary.avgNormal)} km/h)`
+    : "";
+  const delayPart = summary.avgDelaySec !== null
+    ? formatDelay(summary.avgDelaySec)
+    : "Schedule N/A";
+  const busNoun = summary.count === 1 ? "1 bus" : `${summary.count} buses`;
+  const delayedNote = summary.delayedCount > 0
+    ? ` (${summary.delayedCount} delayed)`
+    : "";
+
+  const html =
+    `<div class="area-tip-head">` +
+      `<span class="area-tip-dot" style="background:${summary.badgeColor};"></span>` +
+      `<span>${summary.statusLabel}</span>` +
+    `</div>` +
+    `<div class="area-tip-meta">` +
+      `Avg weight: <strong>${summary.avgWeight.toFixed(2)}</strong> / 1.00<br>` +
+      `Avg speed: <strong>${Math.round(summary.avgSpeed)} km/h</strong>${normalPart}<br>` +
+      `Avg schedule: <strong>${delayPart}</strong>` +
+    `</div>` +
+    `<div class="area-tip-hint">${busNoun} nearby${delayedNote} • Click to zoom in</div>`;
+
+  areaTooltip.setLatLng(e.latlng).setContent(html);
+  if (!isAreaTooltipOpen) {
+    areaTooltip.addTo(map);
+    isAreaTooltipOpen = true;
+  }
+  map.getContainer().style.cursor = "pointer";
+}
+
+map.on("mousemove", (e) => {
+  pendingMouseEvent = e;
+  if (hoverRafId !== null) return;
+  hoverRafId = requestAnimationFrame(() => {
+    hoverRafId = null;
+    if (pendingMouseEvent) updateAreaHover(pendingMouseEvent);
+  });
+});
+
+map.on("mouseout", hideAreaTooltip);
+
+map.on("click", (e) => {
+  if (map.getZoom() >= BUS_ZOOM_THRESHOLD) return;
+  const summary = computeNearbySummary(e.latlng, e.containerPoint);
+  if (!summary) return;
+  hideAreaTooltip();
+  map.flyTo(summary.centerLatLng, BUS_ZOOM_THRESHOLD, { duration: 0.55 });
+});
+
+syncDeviceLayout();
+window.addEventListener("resize", syncDeviceLayout);
+window.addEventListener("orientationchange", syncDeviceLayout);
+
+if (legendToggle) {
+  legendToggle.addEventListener("click", () => {
+    if (document.body.dataset.device !== "mobile") return;
+    setLegendCollapsed(!legendPanel.classList.contains("is-collapsed"));
+  });
+}
+
+map.on("zoomstart dragstart", () => {
+  hideAreaTooltip();
+  if (document.body.dataset.device === "mobile") {
+    setLegendCollapsed(true);
+  }
+});
+
+/* --- Individual Bus Marker Rendering (Zoom 14+) --- */
 function renderBusMarkers() {
   busLayer.clearLayers();
   const vehicles = getActiveVehicles();
@@ -150,16 +400,18 @@ function renderBusMarkers() {
   if (zoom < BUS_ZOOM_THRESHOLD) {
     zoomHint.textContent = isMobile
       ? "Zoom 14+ for individual bus speeds."
-      : "Zoom in (level 14+) to inspect individual buses & speeds.";
+      : "Hover heatmap for area average, or click / zoom 14+ for buses.";
     return;
   }
 
+  hideAreaTooltip();
   zoomHint.textContent = isMobile
     ? "Tap any bus dot for details."
-    : "Showing individual buses. Click any dot for details.";
+    : "Showing individual buses. Hover or click any dot for details.";
   const showPermanentLabels = zoom >= LABEL_ZOOM_THRESHOLD;
 
-  vehicles.forEach(([lat, lon, intensity, speed, route, busId, normalSpeed = null, delaySec = null]) => {
+  vehicles.forEach(([lat, lon, rawIntensity, speed, route, busId, normalSpeed = null, delaySec = null]) => {
+    const intensity = normalizeWeight(rawIntensity);
     const marker = L.circleMarker([lat, lon], {
       radius: zoom >= 15 ? 7 : 5,
       fillColor: congestionColor(intensity),
@@ -180,17 +432,21 @@ function renderBusMarkers() {
         className: "speed-label"
       });
     } else {
-      marker.bindTooltip(`Route ${route} • ${speed} km/h (${delayText})`, {
-        direction: "top",
-        offset: [0, -4]
-      });
+      const normalShort = normalSpeed !== null ? ` vs ~${Math.round(normalSpeed)}` : "";
+      marker.bindTooltip(
+        `Route ${route} • ${speed} km/h${normalShort} (${delayText} • wt ${intensity.toFixed(2)})`,
+        {
+          direction: "top",
+          offset: [0, -4]
+        }
+      );
     }
 
     marker.bindPopup(
       `<strong>Route ${route}</strong> (Bus #${busId})<br>` +
-      `Speed: <strong>${speed} km/h</strong> (Area normal: ${normalText})<br>` +
+      `Speed: <strong>${speed} km/h</strong> (Road normal: ${normalText})<br>` +
       `Schedule: <strong>${delayText}</strong><br>` +
-      `Status: ${congestionStatus(intensity)}`
+      `Weight: <strong>${intensity.toFixed(2)}</strong> (${congestionStatus(intensity)})`
     );
 
     marker.addTo(busLayer);
@@ -199,7 +455,7 @@ function renderBusMarkers() {
 
 function renderCurrentState() {
   const vehicles = getActiveVehicles();
-  const heatPoints = vehicles.map(v => [v[0], v[1], v[2]]);
+  const heatPoints = vehicles.map((v) => [v[0], v[1], normalizeWeight(v[2])]);
   heatLayer.setLatLngs(heatPoints);
 
   const avgSpeed = vehicles.length
