@@ -1,6 +1,109 @@
 <!DOCTYPE html>
 <!--
   File: public/index.html
+  Date: December 21, 2026
+  Name: pkd
+  Description: Live Edmonton bus traffic congestion heatmap with historical playback.
+-->
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Edmonton Traffic Heatmap</title>
+
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css" />
+  <link rel="stylesheet" href="style.css?v=8" />
+
+  <script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="https://cdn.jsdelivr.net/gh/python-visualization/folium@main/folium/templates/leaflet_heat.min.js"></script>
+</head>
+<body>
+  <div id="map"></div>
+
+  <!-- Full View / Fit Map Button -->
+  <button id="fullscreenBtn" class="panel fullscreen-btn" type="button" title="Zoom to fit Edmonton">
+    ⛶ Full View
+  </button>
+
+  <!-- Dual-Mode Panel (bottom-left) -->
+  <div class="panel dual-panel" id="controlPanel">
+    <div class="panel-tabs">
+      <button id="tabLive" class="tab-btn active" type="button">● Live</button>
+      <button id="tabHistory" class="tab-btn" type="button">⏱ 24h History</button>
+    </div>
+
+    <!-- Live Content -->
+    <div id="liveView" class="panel-content active">
+      <div class="live-info">
+        <span class="live-time" id="liveTimeLabel">Fetching live ETS traffic…</span>
+        <span class="live-stats" id="liveStatsLabel"></span>
+      </div>
+      <button id="refreshBtn" type="button" title="Refresh live traffic now">↻ Refresh</button>
+    </div>
+
+    <!-- History Content -->
+    <div id="historyView" class="panel-content">
+      <div class="history-info">
+        <span class="history-time" id="historyTimeLabel">Loading 24h history…</span>
+        <span class="history-stats" id="historyStatsLabel"></span>
+      </div>
+      <div class="history-controls">
+        <button id="playBtn" type="button">Play</button>
+        <input id="timeSlider" type="range" min="0" max="0" value="0" step="1" disabled />
+      </div>
+    </div>
+  </div>
+
+  <!-- Title Banner + Principle Link + Color Legend Stack (bottom-right) -->
+  <div class="right-stack">
+    <div class="panel title-banner">
+      <h1><span class="live-dot"></span>Edmonton Traffic Heatmap</h1>
+      <p>Live &amp; 24h Congestion • ETS Bus Telemetry</p>
+    </div>
+
+    <a class="principle-link" href="principle.html">Principle of Operation</a>
+
+    <div class="panel legend" id="legendPanel">
+      <button class="legend-toggle" id="legendToggle" type="button" aria-expanded="true">
+        <span class="legend-title-full">Traffic Congestion (vs. Road Normal)</span>
+        <span class="legend-title-compact">Legend</span>
+        <span class="legend-mini-bar" aria-hidden="true"></span>
+        <span class="legend-chevron" aria-hidden="true">▾</span>
+      </button>
+
+      <div class="legend-body" id="legendBody">
+        <div class="gradient-bar"></div>
+        <div class="legend-row">
+          <span><span class="swatch" style="background:#dc2626;"></span>Heavy Congestion</span>
+          <strong>&lt; 40% normal &amp; 5m+ late</strong>
+        </div>
+        <div class="legend-row">
+          <span><span class="swatch" style="background:#f97316;"></span>Slow / Delayed</span>
+          <strong>&lt; 65% normal &amp; 3m+ late</strong>
+        </div>
+        <div class="legend-row">
+          <span><span class="swatch" style="background:#22c55e;"></span>Busy Corridor</span>
+          <strong>Multiple normal buses</strong>
+        </div>
+        <div class="legend-row">
+          <span><span class="swatch" style="background:#2563eb;"></span>Normal Flow</span>
+          <strong>≥ 35 km/h or on time</strong>
+        </div>
+        <div class="legend-note">
+          <strong>Road Normal:</strong> Each ~100 m segment's learned cruising speed (~35–55 km/h city, ~70–90 km/h freeway). Brief red-light slows stay normal if &lt; 3 min late.
+        </div>
+        <div class="legend-note" id="zoomHint">
+          Hover heatmap for area average, or click / zoom 14+ for buses.
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js?v=8"></script>
+</body>
+</html><!DOCTYPE html>
+<!--
+  File: public/index.html
   Date: December 11, 2026
   Name: pkd
   Description: Live Edmonton bus traffic congestion heatmap with historical playback.
