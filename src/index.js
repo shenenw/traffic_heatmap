@@ -1,6 +1,6 @@
 /* ==========================================================================
    File: src/index.js
-   Date: December 16, 2026
+   Date: December 21, 2026
    Description: Cloudflare Worker that provides live transit congestion,
                 maintains a 48-slot (24-hour) circular buffer in KV via cron,
                 and serves frontend assets from ./public/.
@@ -12,36 +12,20 @@
    `current_status` (~1–2% of buses). At any instant, ~45–55% of buses report
    < 7 km/h due to transit center layovers, passenger boarding, or red lights.
 
-   To separate real road congestion from transit stations and routine stops,
-   each bus passes through a 5-stage pipeline:
-
-     1. GPS Spike Cutoff:
-        Drop any reading > 110 km/h.
-
-     2. Actively Moving Buses (>= 7 km/h):
-        Score immediately using instantaneous speed.
-
-     3. Layover & Stale-Trip Exclusion (for buses < 7 km/h):
-        Drop if:
-          - currentStatus === 1 (STOPPED_AT, when populated), OR
-          - currentStopSequence <= 1 (trip-start layover at a transit hub), OR
-          - delaySec > 1800 (30+ min late; typically stalled/garaged/stale).
-
-     4. Short-Window Movement Check (for remaining mid-route buses < 7 km/h):
-        Compare current GPS position to the bus's cached anchor from 45–240 s
-        earlier (stored in Worker isolate memory — zero KV writes):
-          - No anchor or displacement < 50 m -> Drop (likely parked/layover).
-          - Displacement >= 50 m -> Compute effective speed = (dist / dt) * 3.6.
-            • Fast recovery (e.g., 24 km/h) -> scores Normal (prevents false
-              red dots from late buses briefly stopped at a red light).
-            • Slow crawl (e.g., 9 km/h) -> scores Slow/Congested.
-            • If effective speed is still < 7 km/h, require delaySec >= 180
-              (3+ min late) to confirm congestion.
-
-     5. Baseline & Delay Scoring:
-        Compare effective speed against the ~100 m cell's 80th-percentile
-        normal speed (baseline.json) and live schedule delay (TripUpdates.pb)
-        to assign intensity: 1.0 (Red), 0.6 (Orange), or 0.2 (Blue).
+   Each bus passes through a 5-stage pipeline:
+     1. GPS Spike Cutoff (> 110 km/h dropped).
+     2. Actively Moving Buses (>= 7 km/h scored directly).
+     3. Layover & Stale-Trip Exclusion (< 7 km/h at stop #1, STOPPED_AT, or > 30m late).
+     4. Short-Window Movement Check (45–240 s GPS displacement >= 50 m).
+     5. Urban Delay-Confirmed Baseline Scoring:
+        - "Road Normal" is the ~100 m cell's 80th-percentile cruising speed
+          (typically 35–55 km/h on city streets, 70–90 km/h on freeways).
+        - On city streets (< 65 km/h baseline), brief slowdowns for red lights
+          or stops stay Normal (0.12) as long as the bus remains on schedule
+          (< 3 min late). Slow (0.60) and Heavy (1.00) require both reduced
+          speed relative to Road Normal AND schedule delay confirmation.
+        - On freeways (>= 65 km/h baseline, no signals), sharp speed drops
+          score Slow/Heavy immediately without waiting for schedule delay.
    ========================================================================== */
 
 const VEHICLE_URLS = [
@@ -63,6 +47,11 @@ const MIN_TRACK_WINDOW_MS = 45 * 1000;   // Minimum 45 s between GPS samples
 const MAX_TRACK_WINDOW_MS = 240 * 1000;  // Maximum 4 min between GPS samples
 const MIN_DISPLACEMENT_METERS = 50;      // < 50 m over 45–240 s = parked / terminal layover
 const MAX_BASELINE_BYTES = 1_500_000;    // Guard against oversized baseline.json exceeding CPU limits
+
+// Congestion intensity weights (kept low for Normal so overlapping corridor buses don't sum to Orange)
+const WEIGHT_NORMAL = 0.12;
+const WEIGHT_SLOW = 0.60;
+const WEIGHT_HEAVY = 1.00;
 
 const textDecoder = new TextDecoder();
 
@@ -89,7 +78,6 @@ class PbReader {
       if (shift < 28) {
         val |= (byte & 0x7f) << shift;
       } else if (shift === 28) {
-        // Preserve signed 32-bit int32 values (e.g., negative schedule delays encoded as 10-byte varints)
         val |= (byte & 0x0f) << 28;
       }
       if ((byte & 0x80) === 0) return val;
@@ -231,7 +219,7 @@ function parseTripUpdatesFeed(bytes, neededTripIds) {
                 const stuEnd = Math.min(tuEnd, r.varint() + r.p);
                 firstStuDelay = parseStopTimeUpdate(r, stuEnd);
               } else {
-                r.skip(2); // Skip remaining stop_time_update messages once first delay is captured
+                r.skip(2);
               }
             } else if (tf === 5 && tw === 0) {
               topDelay = r.varint();
@@ -377,8 +365,6 @@ function resolveEffectiveSpeed(vehicle, delaySec, nowMs) {
   // Read prior position anchor before refreshing it
   const prev = prevBusPositions.get(vehicle.busId);
 
-  // Refresh anchor only if missing or at least MIN_TRACK_WINDOW_MS old,
-  // so rapid manual refreshes don't erase the 45–240 s comparison window.
   if (!prev || (nowMs - prev.ts) >= MIN_TRACK_WINDOW_MS) {
     prevBusPositions.set(vehicle.busId, {
       lat: vehicle.lat,
@@ -393,7 +379,7 @@ function resolveEffectiveSpeed(vehicle, delaySec, nowMs) {
   }
 
   // Stage 3: Exclude transit-station layovers & stale/garaged trips
-  if (vehicle.currentStatus === 1) return null; // Explicit STOPPED_AT
+  if (vehicle.currentStatus === 1) return null;
   if (vehicle.currentStopSequence !== null && vehicle.currentStopSequence <= 1) return null;
   if (delaySec !== null && delaySec > MAX_STOPPED_DELAY_SEC) return null;
 
@@ -404,14 +390,12 @@ function resolveEffectiveSpeed(vehicle, delaySec, nowMs) {
 
   const distMeters = haversineMeters(prev.lat, prev.lon, vehicle.lat, vehicle.lon);
   if (distMeters < MIN_DISPLACEMENT_METERS) {
-    // Bus stayed within 50 m for 45–240 s -> likely terminal layover or parked
     return null;
   }
 
   const avgSpeedKmh = (distMeters / (dtMs / 1000)) * 3.6;
   if (avgSpeedKmh > MAX_VALID_SPEED_KMH) return null;
 
-  // If even the multi-minute average is < 7 km/h, require 3+ min schedule delay
   if (avgSpeedKmh < MIN_MOVING_SPEED_KMH && (delaySec === null || delaySec < MIN_CREEP_CONFIRM_DELAY_SEC)) {
     return null;
   }
@@ -428,20 +412,71 @@ function prunePositionCache(nowMs) {
   }
 }
 
-/* --- Stage 5: Congestion Intensity Scoring --- */
+/* --- Stage 5: Urban Signal-Tolerant Congestion Scoring --- */
 function calculateCongestion(speedKmh, normalSpeed, delaySec) {
-  if (normalSpeed !== null && normalSpeed >= 10.0) {
-    const ratio = speedKmh / normalSpeed;
-    if (ratio < 0.50 || (ratio < 0.65 && delaySec !== null && delaySec >= 180)) return 1.0;
-    if (ratio < 0.75 || (ratio < 0.85 && delaySec !== null && delaySec >= 240)) return 0.6;
-    return 0.2;
+  const isFreewayCell = normalSpeed !== null && normalSpeed >= 65.0;
+  const isCalibrated = normalSpeed !== null && normalSpeed >= 15.0;
+  const ratio = isCalibrated ? speedKmh / normalSpeed : null;
+
+  // 1. Freeways / expressways (Road Normal >= 65 km/h, e.g., Henday, Whitemud, Yellowhead):
+  //    No red lights or mid-lane stops exist here, so sharp drops indicate real congestion.
+  if (isFreewayCell) {
+    if (speedKmh < 30.0 || (ratio < 0.45 && (delaySec === null || delaySec >= 120))) {
+      return WEIGHT_HEAVY;
+    }
+    if (speedKmh < 50.0 || ratio < 0.70) {
+      return WEIGHT_SLOW;
+    }
+    return WEIGHT_NORMAL;
   }
+
+  // 2. City streets cruising >= 35 km/h are normal urban flow
+  //    (unless significantly below a fast arterial baseline AND 5+ min late).
+  if (speedKmh >= 35.0) {
+    if (ratio !== null && ratio < 0.65 && delaySec !== null && delaySec >= 300) {
+      return WEIGHT_SLOW;
+    }
+    return WEIGHT_NORMAL;
+  }
+
+  // 3. City streets (< 35 km/h) WITH live schedule delay data:
+  //    ETS schedules bake in normal red lights & stops. An on-time bus (< 3 min / 180 s late)
+  //    decelerating or accelerating at an intersection is normal city driving, not a jam.
   if (delaySec !== null) {
-    if ((speedKmh < 20 && delaySec >= 180) || (speedKmh < 30 && delaySec >= 360)) return 1.0;
-    if ((speedKmh < 25 && delaySec >= 60) || (speedKmh < 40 && delaySec >= 180)) return 0.6;
-    return 0.2;
+    if (delaySec < 180) {
+      if (speedKmh < 10.0 && normalSpeed !== null && normalSpeed >= 35.0) {
+        return WEIGHT_SLOW;
+      }
+      return WEIGHT_NORMAL;
+    }
+
+    // Bus is 3+ min late: confirm actual road slowdown vs. road normal
+    if (
+      (delaySec >= 300 && (speedKmh < 18.0 || (ratio !== null && ratio < 0.40))) ||
+      (delaySec >= 180 && speedKmh < 12.0)
+    ) {
+      return WEIGHT_HEAVY;
+    }
+
+    if (
+      (ratio !== null && ratio < 0.65) ||
+      (ratio === null && speedKmh < 25.0)
+    ) {
+      return WEIGHT_SLOW;
+    }
+
+    return WEIGHT_NORMAL;
   }
-  return speedKmh < 15 ? 0.6 : speedKmh < 35 ? 0.4 : 0.2;
+
+  // 4. Fallback when TripUpdates delay is missing (delaySec === null):
+  //    Do not penalize normal 15–34 km/h signal/stop cycles without delay confirmation.
+  if (speedKmh < 10.0 && (normalSpeed === null || normalSpeed >= 30.0)) {
+    return WEIGHT_HEAVY;
+  }
+  if (speedKmh < 15.0 && (ratio === null || ratio < 0.45)) {
+    return WEIGHT_SLOW;
+  }
+  return WEIGHT_NORMAL;
 }
 
 async function fetchFeedBytes(urls, headers) {
@@ -513,7 +548,7 @@ function formatEdmontonLabel(date) {
 
 async function handleLiveTraffic(request, env) {
   const headers = {
-    "User-Agent": "Mozilla/5.0 (compatible; EdmontonTrafficHeatmap/2.0)",
+    "User-Agent": "Mozilla/5.0 (compatible; EdmontonTrafficHeatmap/2.1)",
     "Accept": "application/x-protobuf, application/octet-stream, */*"
   };
 
@@ -525,7 +560,6 @@ async function handleLiveTraffic(request, env) {
 
   const rawVehicles = parseVehiclesFeed(vehBytes);
 
-  // Only decode TripUpdates for tripIds currently operated by active vehicles
   const neededTripIds = new Set();
   for (let i = 0; i < rawVehicles.length; i++) {
     const tid = rawVehicles[i].tripId;
@@ -602,12 +636,10 @@ async function updateHistoryBuffer(env) {
     let history = (await kv.get("rolling_48_history", { type: "json" })) || [];
     if (!Array.isArray(history)) history = [];
 
-    // Replace current 30-min slot if exists, otherwise append
     history = history.filter((s) => s.slot_key !== snapshot.slot_key);
     history.push(snapshot);
     history.sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
 
-    // Cap at exactly 48 slots (24 hours of 30-minute snapshots)
     if (history.length > 48) {
       history = history.slice(-48);
     }
@@ -629,8 +661,6 @@ export default {
 
     if (url.pathname === "/api/live" || url.pathname === "/api/live/") {
       try {
-        // Short 15-second edge cache keyed by canonical pathname (ignores ?t=... cache-buster)
-        // so simultaneous visitors share one protobuf parse instead of burning CPU per hit.
         const cache = caches.default;
         const cacheKey = new Request(new URL("/api/live", url.origin).toString(), { method: "GET" });
         const cachedRes = await cache.match(cacheKey);
