@@ -1,244 +1,333 @@
 <!DOCTYPE html>
 <!--
   File: public/principle.html
-  Date: December 14, 2026
+  Date: December 21, 2026
   Name: pkd
-  Description: Concise Principle of Operation for the Edmonton Traffic Heatmap.
+  Description: Visitor-friendly explanation of how the Edmonton Traffic Heatmap
+               turns live ETS bus telemetry into urban congestion insights.
 -->
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Principle of Operation — Edmonton Traffic Heatmap</title>
+  <title>How It Works • Edmonton Traffic Heatmap</title>
   <style>
-    * { box-sizing: border-box; }
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --card-alt: #172033;
+      --border: rgba(148, 163, 184, 0.2);
+      --text: #f1f5f9;
+      --muted: #cbd5e1;
+      --subtle: #94a3b8;
+      --accent: #38bdf8;
+      --blue: #2563eb;
+      --green: #22c55e;
+      --orange: #f97316;
+      --red: #dc2626;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
     body {
       margin: 0;
-      padding: 24px 16px 48px;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: #f1f5f9;
-      color: #1e293b;
-      line-height: 1.6;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+      padding: 28px 18px 60px;
     }
+
     .container {
-      max-width: 780px;
+      max-width: 840px;
       margin: 0 auto;
-      background: #ffffff;
-      border-radius: 12px;
-      padding: 28px 26px;
-      box-shadow: 0 4px 18px rgba(15, 23, 42, 0.08);
     }
+
+    .top-nav {
+      margin-bottom: 22px;
+    }
+
     .back-link {
-      display: inline-block;
-      margin-bottom: 18px;
-      padding: 6px 12px;
-      border-radius: 7px;
-      background: #0f172a;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--accent);
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 0.95rem;
+      background: rgba(56, 189, 248, 0.1);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      padding: 8px 14px;
+      border-radius: 999px;
+      transition: background 0.15s ease;
+    }
+
+    .back-link:hover {
+      background: rgba(56, 189, 248, 0.18);
+    }
+
+    header {
+      margin-bottom: 28px;
+    }
+
+    h1 {
+      font-size: clamp(1.65rem, 3.5vw, 2.2rem);
+      margin: 0 0 10px;
+      letter-spacing: -0.02em;
+    }
+
+    .lead {
+      font-size: 1.08rem;
+      color: var(--muted);
+      margin: 0;
+    }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 22px 24px;
+      margin-bottom: 20px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+    }
+
+    h2 {
+      font-size: 1.22rem;
+      margin: 0 0 12px;
+      color: #ffffff;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    p {
+      margin: 0 0 12px;
+      color: var(--muted);
+    }
+
+    p:last-child {
+      margin-bottom: 0;
+    }
+
+    .term {
       color: #ffffff;
       font-weight: 600;
-      font-size: 13px;
-      text-decoration: none;
     }
-    .back-link:hover {
-      background: #1e293b;
-      color: #fcd34d;
+
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.88em;
+      background: rgba(15, 23, 42, 0.65);
+      border: 1px solid var(--border);
+      padding: 2px 6px;
+      border-radius: 5px;
+      color: #e2e8f0;
     }
-    h1 {
-      margin: 0 0 6px 0;
-      font-size: 25px;
-      color: #0f172a;
-      line-height: 1.25;
+
+    .color-grid {
+      display: grid;
+      gap: 12px;
+      margin-top: 14px;
     }
-    .subtitle {
-      margin: 0 0 22px 0;
-      color: #64748b;
-      font-size: 14px;
+
+    .color-item {
+      display: grid;
+      grid-template-columns: 150px 1fr;
+      gap: 12px;
+      align-items: start;
+      background: var(--card-alt);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
     }
-    h2 {
-      margin: 24px 0 10px 0;
-      font-size: 17px;
-      color: #0f172a;
-      border-bottom: 2px solid #e2e8f0;
-      padding-bottom: 5px;
-    }
-    p {
-      margin: 0 0 12px 0;
-      font-size: 14.5px;
-    }
-    ul {
-      margin: 8px 0 14px 0;
-      padding-left: 20px;
-      font-size: 14.5px;
-    }
-    li {
-      margin-bottom: 7px;
-    }
-    .callout {
-      background: #f8fafc;
-      border-left: 4px solid #2563eb;
-      padding: 11px 14px;
-      border-radius: 0 8px 8px 0;
-      margin: 12px 0;
-      font-size: 14px;
-    }
-    table {
-      width: 100%;
-      border-collapse: collapse;
-      margin: 12px 0 14px 0;
-      font-size: 13.5px;
-    }
-    th, td {
-      text-align: left;
-      padding: 9px 10px;
-      border-bottom: 1px solid #e2e8f0;
-      vertical-align: top;
-    }
-    th {
-      background: #f8fafc;
-      color: #0f172a;
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
       font-weight: 700;
+      font-size: 0.92rem;
+      color: #ffffff;
     }
+
     .dot {
-      display: inline-block;
-      width: 10px;
-      height: 10px;
+      width: 12px;
+      height: 12px;
       border-radius: 50%;
-      margin-right: 6px;
-      vertical-align: middle;
+      flex-shrink: 0;
+      border: 1.5px solid rgba(255, 255, 255, 0.85);
     }
-    .footer-note {
-      margin-top: 26px;
-      padding-top: 14px;
-      border-top: 1px solid #e2e8f0;
-      font-size: 12.5px;
-      color: #64748b;
+
+    .steps {
+      margin: 12px 0 0;
+      padding-left: 20px;
+      color: var(--muted);
     }
+
+    .steps li {
+      margin-bottom: 10px;
+    }
+
+    .steps li:last-child {
+      margin-bottom: 0;
+    }
+
+    .callout {
+      background: rgba(56, 189, 248, 0.08);
+      border-left: 3px solid var(--accent);
+      padding: 12px 14px;
+      border-radius: 0 8px 8px 0;
+      margin-top: 14px;
+      font-size: 0.95rem;
+      color: var(--muted);
+    }
+
+    footer {
+      margin-top: 28px;
+      text-align: center;
+      font-size: 0.88rem;
+      color: var(--subtle);
+    }
+
     @media (max-width: 600px) {
-      .container { padding: 20px 16px; }
-      h1 { font-size: 21px; }
-      th, td { padding: 7px 6px; font-size: 12.5px; }
+      .card {
+        padding: 18px 16px;
+      }
+      .color-item {
+        grid-template-columns: 1fr;
+        gap: 6px;
+      }
     }
   </style>
 </head>
 <body>
-  <main class="container">
-    <a class="back-link" href="index.html">← Back to Live Map</a>
-    <h1>Principle of Operation</h1>
-    <p class="subtitle">Edmonton Traffic Heatmap — Measuring Live &amp; 24-Hour Road Congestion from ETS Buses</p>
+  <div class="container">
+    <nav class="top-nav">
+      <a class="back-link" href="index.html">← Back to Live Traffic Map</a>
+    </nav>
 
-    <h2>1. Architecture &amp; Operating Modes</h2>
-    <p>
-      Rather than relying on roadside cameras or pavement loop sensors, this system uses Edmonton
-      Transit Service (ETS) buses as roving traffic probes. A Cloudflare Worker ingests ETS GTFS-RT
-      protobuf feeds (<code>VehiclePositions.pb</code> and <code>TripUpdates.pb</code>) to track
-      vehicle speed and schedule adherence across two modes:
-    </p>
-    <ul>
-      <li>
-        <strong>Live Mode (<code>/api/live</code>):</strong> Polls automatically every 60 seconds,
-        or on demand via <strong>Refresh</strong>.
-      </li>
-      <li>
-        <strong>24-Hour History (<code>/api/history</code>):</strong> A Cron Trigger saves a
-        snapshot every 30 minutes into a rolling 48-slot Cloudflare KV buffer for timeline scrubbing
-        and animated playback.
-      </li>
-    </ul>
+    <header>
+      <h1>How the Edmonton Traffic Heatmap Works</h1>
+      <p class="lead">
+        Instead of road sensors or cameras, this map uses hundreds of active Edmonton Transit Service (ETS) buses as live roving traffic probes across the city.
+      </p>
+    </header>
 
-    <h2>2. Filtering Out Transit Stops, Layovers &amp; Red Lights</h2>
-    <p>
-      Roughly half of active buses report speeds under 7 km/h at any instant due to layovers,
-      boarding, or traffic signals. Each bus passes through a 4-step filter to isolate real road
-      slowdowns and determine its <strong>effective speed</strong>:
-    </p>
-    <ul>
-      <li>
-        <strong>GPS Spike Cutoff (&gt; 110 km/h):</strong> Readings above 110 km/h are discarded.
-      </li>
-      <li>
-        <strong>Moving Buses (&ge; 7 km/h):</strong> Scored immediately using instantaneous speed.
-      </li>
-      <li>
-        <strong>Layover &amp; Stale-Trip Exclusion (&lt; 7 km/h):</strong> Dropped if marked
-        <code>STOPPED_AT</code>, at trip start (<code>stopSequence &le; 1</code>), or delayed over
-        30 minutes (stalled or garaged).
-      </li>
-      <li>
-        <strong>Short-Window Movement Check (45 s – 4 min):</strong> Remaining buses under 7 km/h
-        are compared against their cached GPS position from 45–240 seconds earlier. Buses moving
-        <strong>&lt; 50 m</strong> are dropped as parked/dwelling; buses moving <strong>&ge; 50 m</strong>
-        are scored using their average speed over that window (requiring &ge; 3 minutes of schedule
-        delay if the average remains under 7 km/h).
-      </li>
-    </ul>
+    <section class="card">
+      <h2>1. Buses as Live Traffic Sensors (GTFS-Realtime)</h2>
+      <p>
+        Every few seconds, ETS broadcasts the GPS location, instantaneous speed, and schedule status of active buses using an open public transit format called <span class="term">GTFS-Realtime (GTFS-RT)</span> — specifically two live feeds: <code>VehiclePositions</code> (where each bus is and how fast it is moving) and <code>TripUpdates</code> (how many minutes early or late each bus is running).
+      </p>
+      <p>
+        When buses bog down along a corridor, general traffic on that road is almost always slowing down too. The challenge is telling the difference between a real traffic jam and a bus simply doing bus things.
+      </p>
+    </section>
 
-    <h2>3. Baseline Comparison &amp; Congestion Scoring</h2>
-    <p>
-      Edmonton is mapped into ~100 m &times; 100 m grid cells. Any cell with at least 5 historical
-      samples uses its 80th-percentile speed as the local normal free-flow baseline, paired with
-      live schedule delay from <code>TripUpdates.pb</code>:
-    </p>
-    <div class="callout">
-      <strong>Context Matters:</strong> 18 km/h on a 60 km/h arterial (30% of normal) flags as
-      <strong>heavy congestion</strong>, whereas 18 km/h in a 20 km/h downtown turn or transit loop
-      (90% of normal) registers as <strong>normal flow</strong>.
-    </div>
-    <table>
-      <thead>
-        <tr>
-          <th>Condition</th>
-          <th>Calibrated Cell (Normal Speed &ge; 10 km/h)</th>
-          <th>Uncalibrated Cell (Schedule Delay Fallback)</th>
-          <th>Score &amp; Marker</th>
-        </tr>
-      </thead>
-      <tbody>
-        <tr>
-          <td><strong>Heavy Congestion</strong></td>
-          <td>&lt; 50% of normal, <em>or</em> &lt; 65% &amp; &ge; 3 min late</td>
-          <td>&lt; 20 km/h &amp; &ge; 3 min late, <em>or</em> &lt; 30 km/h &amp; &ge; 6 min late</td>
-          <td><span class="dot" style="background:#dc2626;"></span><strong>1.0 (Red)</strong></td>
-        </tr>
-        <tr>
-          <td><strong>Slow / Delayed</strong></td>
-          <td>&lt; 75% of normal, <em>or</em> &lt; 85% &amp; &ge; 4 min late</td>
-          <td>&lt; 25 km/h &amp; &ge; 1 min late, <em>or</em> &lt; 40 km/h &amp; &ge; 3 min late</td>
-          <td><span class="dot" style="background:#f97316;"></span><strong>0.6 (Orange)</strong></td>
-        </tr>
-        <tr>
-          <td><strong>Normal Flow</strong></td>
-          <td>&ge; 75% of normal speed (or on time)</td>
-          <td>Moving steadily / on time</td>
-          <td><span class="dot" style="background:#2563eb;"></span><strong>0.2 (Blue)</strong></td>
-        </tr>
-      </tbody>
-    </table>
-    <p>
-      Cells lacking both a baseline and delay data fall back to raw speed bands (&lt; 15 km/h = 0.6,
-      15–35 km/h = 0.4, &ge; 35 km/h = 0.2). On the heatmap, nearby points blend from blue through
-      lime (clustered normal traffic) to orange and red.
-    </p>
+    <section class="card">
+      <h2>2. What "Road Normal" Means (80th-Percentile Baseline)</h2>
+      <p>
+        Driving 45 km/h is brisk on Jasper Avenue, normal on a neighbourhood arterial, and backed up on Whitemud Drive. Using one fixed speed limit for the whole city would make downtown look permanently jammed.
+      </p>
+      <p>
+        Instead, the system divides Edmonton's roads into small <span class="term">~100 m × 100 m grid cells</span> and learns each block's own <span class="term">Road Normal</span> using the <span class="term">80th-percentile cruising speed</span> of moving buses recorded there over time:
+      </p>
+      <div class="callout">
+        <strong>In plain English:</strong> Imagine recording 100 bus speeds on one specific block from slowest to fastest. Speed #80 represents how fast buses cruise on that exact stretch when lights are green and lanes are clear — typically <strong>35–55 km/h</strong> on city streets and <strong>70–90 km/h</strong> on freeways like Anthony Henday Drive or Whitemud Drive.
+      </div>
+    </section>
 
-    <h2>4. Map Inspection &amp; Controls</h2>
-    <ul>
-      <li>
-        <strong>Zoom 14+ (Bus Dots):</strong> Displays individual buses; click or tap any dot for
-        its route, bus ID, effective speed, local normal speed, and schedule status.
-      </li>
-      <li>
-        <strong>Zoom 15+ (Speed Tags):</strong> Shows live speed labels directly above each marker.
-      </li>
-      <li>
-        <strong>Full View &amp; Mobile Legend:</strong> <strong>Full View</strong> resets the camera
-        to the Edmonton metro bounds. On mobile screens, the legend collapses automatically during
-        panning or zooming.
-      </li>
-    </ul>
+    <section class="card">
+      <h2>3. Why Red Lights Don't Turn the Map Orange</h2>
+      <p>
+        In normal city driving, you might cruise at 50–60 km/h for several blocks and then slow down or stop for a red light. If the map judged traffic by speed alone, every intersection in Edmonton would flash orange or red all day.
+      </p>
+      <p>
+        To fix this, the map combines <span class="term">speed vs. Road Normal</span> with <span class="term">schedule adherence (delay confirmation)</span>:
+      </p>
+      <ul class="steps">
+        <li>
+          <span class="term">On-time city slowdowns stay Blue:</span> ETS schedules already build in time for normal red lights and passenger stops. On city streets, if a bus slows below 35 km/h for an intersection but is still on schedule (less than 3 minutes late), it is scored as normal urban traffic.
+        </li>
+        <li>
+          <span class="term">Real delays trigger Orange and Red:</span> When road congestion holds buses back across multiple lights, schedule delay builds up. Slow speed <em>plus</em> running 3 to 5+ minutes behind schedule confirms real congestion.
+        </li>
+        <li>
+          <span class="term">Freeways react immediately:</span> Freeways (cells with a Road Normal of 65 km/h or higher) don't have traffic lights or bus stops in live lanes, so sharp speed drops below 50 km/h show up right away without waiting for schedule delay.
+        </li>
+      </ul>
+    </section>
 
-    <div class="footer-note">
-      Data source: City of Edmonton Open Data / ETS GTFS-RT real-time feeds. Coverage reflects active
-      transit corridors; unserviced residential streets and overnight service breaks show minimal data.
-    </div>
-  </main>
+    <section class="card">
+      <h2>4. What the Map Colors &amp; Weights Mean</h2>
+      <p>
+        Each active bus receives a <span class="term">congestion weight</span> between <code>0.12</code> and <code>1.00</code>. On the overview map, nearby buses blend smoothly into a heatmap:
+      </p>
+
+      <div class="color-grid">
+        <div class="color-item">
+          <span class="badge"><span class="dot" style="background:var(--blue);"></span>Normal Flow</span>
+          <div>
+            <strong>Weight 0.12</strong> — Cruising at 35+ km/h on city streets (or 70%+ of freeway normal), or slowing briefly for a red light/stop while running on time (&lt; 3 min late).
+          </div>
+        </div>
+
+        <div class="color-item">
+          <span class="badge"><span class="dot" style="background:var(--green);"></span>Busy Corridor</span>
+          <div>
+            <strong>Overlapping Normal Buses</strong> — Multiple on-time buses travelling close together on high-frequency avenues (such as Jasper Ave, Whyte Ave, or 97 Street). Traffic is dense, not jammed.
+          </div>
+        </div>
+
+        <div class="color-item">
+          <span class="badge"><span class="dot" style="background:var(--orange);"></span>Slow / Delayed</span>
+          <div>
+            <strong>Weight 0.60</strong> — City bus moving under 65% of Road Normal <em>and</em> 3+ minutes late (or freeway flow dropping under 50 km/h).
+          </div>
+        </div>
+
+        <div class="color-item">
+          <span class="badge"><span class="dot" style="background:var(--red);"></span>Heavy Congestion</span>
+          <div>
+            <strong>Weight 1.00</strong> — City bus crawling under 40% of Road Normal (or under 18 km/h) <em>and</em> 5+ minutes late, or freeway traffic dropping below 30 km/h.
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>5. Filtering Out Parked Buses &amp; Transit Centres</h2>
+      <p>
+        At any moment, nearly half of ETS buses report speeds under 7 km/h because they are laying over at a transit centre or boarding riders. Before any bus appears on the map, a <span class="term">5-stage filtering pipeline</span> cleans the feed:
+      </p>
+      <ol class="steps">
+        <li><span class="term">GPS Spike Cutoff:</span> Discards hardware glitches reporting speeds over 110 km/h.</li>
+        <li><span class="term">Active Cruisers:</span> Buses moving at 7 km/h or faster pass straight through to scoring.</li>
+        <li><span class="term">Terminal Layover Exclusion:</span> Drops stopped buses waiting at their very first stop ( transit hub layovers), buses explicitly flagged <code>STOPPED_AT</code>, or out-of-service trips over 30 minutes late.</li>
+        <li><span class="term">Short-Window Movement Check (Haversine Distance):</span> For mid-route buses under 7 km/h, the server compares current GPS coordinates to the bus's position 45–240 seconds earlier. If it moved less than 50 metres, it is parked and hidden; if it moved 50+ metres, its multi-minute rolling average speed is used.</li>
+        <li><span class="term">Baseline &amp; Delay Scoring:</span> Compares effective speed against the block's learned Road Normal and live schedule delay.</li>
+      </ol>
+    </section>
+
+    <section class="card">
+      <h2>6. Exploring the Map: Hover Previews, Zoom &amp; 24h Playback</h2>
+      <ul class="steps">
+        <li>
+          <span class="term">Area Hover Preview (Zoom &lt; 14):</span> Move your mouse over any coloured corridor to see a <span class="term">distance-weighted average</span> of the buses underneath your cursor — showing average congestion weight, average speed vs. Road Normal, and schedule status before you click to zoom in.
+        </li>
+        <li>
+          <span class="term">Individual Bus Inspection (Zoom 14+):</span> Zooming in reveals individual colour-coded bus dots with route numbers, speeds, and exact delays.
+        </li>
+        <li>
+          <span class="term">Live Edge &amp; 24-Hour Circular Buffer:</span> A serverless <span class="term">Cloudflare Worker</span> decodes the live binary Protobuf feeds on demand, while an automated 30-minute background task (<span class="term">Cron Trigger</span>) records a rolling 48-snapshot (24-hour) history in <span class="term">Cloudflare KV</span> so you can replay rush hours and winter storm slowdowns.
+        </li>
+      </ul>
+    </section>
+
+    <footer>
+      Data sourced from City of Edmonton Open Data / ETS GTFS-Realtime feeds. Not affiliated with the City of Edmonton.
+    </footer>
+  </div>
 </body>
 </html>
