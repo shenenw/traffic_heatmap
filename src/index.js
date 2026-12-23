@@ -1,31 +1,9 @@
 /* ==========================================================================
    File: src/index.js
-   Date: December 21, 2026
+   Date: December 23, 2026
    Description: Cloudflare Worker that provides live transit congestion,
                 maintains a 48-slot (24-hour) circular buffer in KV via cron,
                 and serves frontend assets from ./public/.
-
-   ==========================================================================
-   CONGESTION & STATION-EXCLUSION ALGORITHM
-   ==========================================================================
-   ETS GTFS-RT feeds do not populate `congestion_level` and rarely populate
-   `current_status` (~1–2% of buses). At any instant, ~45–55% of buses report
-   < 7 km/h due to transit center layovers, passenger boarding, or red lights.
-
-   Each bus passes through a 5-stage pipeline:
-     1. GPS Spike Cutoff (> 110 km/h dropped).
-     2. Actively Moving Buses (>= 7 km/h scored directly).
-     3. Layover & Stale-Trip Exclusion (< 7 km/h at stop #1, STOPPED_AT, or > 30m late).
-     4. Short-Window Movement Check (45–240 s GPS displacement >= 50 m).
-     5. Urban Delay-Confirmed Baseline Scoring:
-        - "Road Normal" is the ~100 m cell's 80th-percentile cruising speed
-          (typically 35–55 km/h on city streets, 70–90 km/h on freeways).
-        - On city streets (< 65 km/h baseline), brief slowdowns for red lights
-          or stops stay Normal (0.12) as long as the bus remains on schedule
-          (< 3 min late). Slow (0.60) and Heavy (1.00) require both reduced
-          speed relative to Road Normal AND schedule delay confirmation.
-        - On freeways (>= 65 km/h baseline, no signals), sharp speed drops
-          score Slow/Heavy immediately without waiting for schedule delay.
    ========================================================================== */
 
 const VEHICLE_URLS = [
@@ -38,26 +16,29 @@ const TRIP_UPDATE_URLS = [
   "http://gtfs.edmonton.ca/TMGTFSRealTimeWebService/TripUpdate/TripUpdates.pb"
 ];
 
-// Tuning constants for station exclusion & short-window movement recovery
 const MIN_MOVING_SPEED_KMH = 7.0;
 const MAX_VALID_SPEED_KMH = 110.0;
-const MAX_STOPPED_DELAY_SEC = 1800;      // Ignore stopped buses > 30 min late (stale/garaged)
-const MIN_CREEP_CONFIRM_DELAY_SEC = 180; // Require 3+ min delay if recovered avg speed < 7 km/h
-const MIN_TRACK_WINDOW_MS = 45 * 1000;   // Minimum 45 s between GPS samples
-const MAX_TRACK_WINDOW_MS = 240 * 1000;  // Maximum 4 min between GPS samples
-const MIN_DISPLACEMENT_METERS = 50;      // < 50 m over 45–240 s = parked / terminal layover
-const MAX_BASELINE_BYTES = 1_500_000;    // Guard against oversized baseline.json exceeding CPU limits
+const MAX_STOPPED_DELAY_SEC = 1800;
+const MIN_CREEP_CONFIRM_DELAY_SEC = 180;
+const MIN_TRACK_WINDOW_MS = 45 * 1000;
+const MAX_TRACK_WINDOW_MS = 240 * 1000;
+const MIN_DISPLACEMENT_METERS = 50;
+const MAX_BASELINE_BYTES = 5_000_000;
 
-// Congestion intensity weights (kept low for Normal so overlapping corridor buses don't sum to Orange)
-const WEIGHT_NORMAL = 0.12;
-const WEIGHT_SLOW = 0.60;
+const NEIGHBOR_LAT_DEG = 0.0036;
+const NEIGHBOR_LON_DEG = 0.0060;
+const DEFAULT_URBAN_NORMAL_KMH = 44.0;
+
+const WEIGHT_NORMAL = 0.15;
+const WEIGHT_MODERATE = 0.38;
+const WEIGHT_SLOW = 0.68;
 const WEIGHT_HEAVY = 1.00;
 
 const textDecoder = new TextDecoder();
 
-let cachedBaseline = null;
+let cachedRawBaseline = null;
+const cachedP80Baseline = Object.create(null);
 
-// In-memory anchor map: busId -> { lat, lon, ts }
 const prevBusPositions = new Map();
 
 /* --- Fast Zero-Allocation Protobuf Wire Reader for GTFS-RT (.pb) --- */
@@ -358,13 +339,9 @@ function percentile(values, p) {
 /* --- Stage 1–4: Effective Speed & Station-Exclusion Resolver --- */
 function resolveEffectiveSpeed(vehicle, delaySec, nowMs) {
   const instSpeedKmh = vehicle.speedMs * 3.6;
-
-  // Stage 1: Discard impossible GPS speed spikes
   if (instSpeedKmh > MAX_VALID_SPEED_KMH) return null;
 
-  // Read prior position anchor before refreshing it
   const prev = prevBusPositions.get(vehicle.busId);
-
   if (!prev || (nowMs - prev.ts) >= MIN_TRACK_WINDOW_MS) {
     prevBusPositions.set(vehicle.busId, {
       lat: vehicle.lat,
@@ -373,25 +350,20 @@ function resolveEffectiveSpeed(vehicle, delaySec, nowMs) {
     });
   }
 
-  // Stage 2: Actively moving buses are scored directly
   if (instSpeedKmh >= MIN_MOVING_SPEED_KMH) {
     return instSpeedKmh;
   }
 
-  // Stage 3: Exclude transit-station layovers & stale/garaged trips
   if (vehicle.currentStatus === 1) return null;
   if (vehicle.currentStopSequence !== null && vehicle.currentStopSequence <= 1) return null;
   if (delaySec !== null && delaySec > MAX_STOPPED_DELAY_SEC) return null;
 
-  // Stage 4: Short-window displacement check for paused/creeping mid-route buses
   if (!prev) return null;
   const dtMs = nowMs - prev.ts;
   if (dtMs < MIN_TRACK_WINDOW_MS || dtMs > MAX_TRACK_WINDOW_MS) return null;
 
   const distMeters = haversineMeters(prev.lat, prev.lon, vehicle.lat, vehicle.lon);
-  if (distMeters < MIN_DISPLACEMENT_METERS) {
-    return null;
-  }
+  if (distMeters < MIN_DISPLACEMENT_METERS) return null;
 
   const avgSpeedKmh = (distMeters / (dtMs / 1000)) * 3.6;
   if (avgSpeedKmh > MAX_VALID_SPEED_KMH) return null;
@@ -412,70 +384,59 @@ function prunePositionCache(nowMs) {
   }
 }
 
-/* --- Stage 5: Urban Signal-Tolerant Congestion Scoring --- */
-function calculateCongestion(speedKmh, normalSpeed, delaySec) {
-  const isFreewayCell = normalSpeed !== null && normalSpeed >= 65.0;
-  const isCalibrated = normalSpeed !== null && normalSpeed >= 15.0;
-  const ratio = isCalibrated ? speedKmh / normalSpeed : null;
+/* --- Stage 5: Corridor-Consensus Congestion Scoring --- */
+function calculateCorridorCongestion(speedKmh, normalSpeed, delaySec, neighborAvgSpeed, neighborCount) {
+  const hasNormal = normalSpeed !== null && normalSpeed >= 15.0;
+  const hasDelay = delaySec !== null;
+  const isFreeway = hasNormal && normalSpeed >= 65.0;
 
-  // 1. Freeways / expressways (Road Normal >= 65 km/h, e.g., Henday, Whitemud, Yellowhead):
-  //    No red lights or mid-lane stops exist here, so sharp drops indicate real congestion.
-  if (isFreewayCell) {
-    if (speedKmh < 30.0 || (ratio < 0.45 && (delaySec === null || delaySec >= 120))) {
-      return WEIGHT_HEAVY;
-    }
-    if (speedKmh < 50.0 || ratio < 0.70) {
-      return WEIGHT_SLOW;
-    }
+  const refNormal = hasNormal ? normalSpeed : DEFAULT_URBAN_NORMAL_KMH;
+  const rawRatio = speedKmh / refNormal;
+
+  if (isFreeway) {
+    if (speedKmh < 35.0 || rawRatio < 0.48) return WEIGHT_HEAVY;
+    if (speedKmh < 55.0 || rawRatio < 0.75) return WEIGHT_SLOW;
     return WEIGHT_NORMAL;
   }
 
-  // 2. City streets cruising >= 35 km/h are normal urban flow
-  //    (unless significantly below a fast arterial baseline AND 5+ min late).
-  if (speedKmh >= 35.0) {
-    if (ratio !== null && ratio < 0.65 && delaySec !== null && delaySec >= 300) {
-      return WEIGHT_SLOW;
-    }
-    return WEIGHT_NORMAL;
-  }
+  const corridorSpeed = neighborCount > 0
+    ? 0.60 * speedKmh + 0.40 * neighborAvgSpeed
+    : speedKmh;
+  const effRatio = corridorSpeed / refNormal;
 
-  // 3. City streets (< 35 km/h) WITH live schedule delay data:
-  //    ETS schedules bake in normal red lights & stops. An on-time bus (< 3 min / 180 s late)
-  //    decelerating or accelerating at an intersection is normal city driving, not a jam.
-  if (delaySec !== null) {
-    if (delaySec < 180) {
-      if (speedKmh < 10.0 && normalSpeed !== null && normalSpeed >= 35.0) {
-        return WEIGHT_SLOW;
-      }
-      return WEIGHT_NORMAL;
-    }
-
-    // Bus is 3+ min late: confirm actual road slowdown vs. road normal
-    if (
-      (delaySec >= 300 && (speedKmh < 18.0 || (ratio !== null && ratio < 0.40))) ||
-      (delaySec >= 180 && speedKmh < 12.0)
-    ) {
-      return WEIGHT_HEAVY;
-    }
-
-    if (
-      (ratio !== null && ratio < 0.65) ||
-      (ratio === null && speedKmh < 25.0)
-    ) {
-      return WEIGHT_SLOW;
-    }
-
-    return WEIGHT_NORMAL;
-  }
-
-  // 4. Fallback when TripUpdates delay is missing (delaySec === null):
-  //    Do not penalize normal 15–34 km/h signal/stop cycles without delay confirmation.
-  if (speedKmh < 10.0 && (normalSpeed === null || normalSpeed >= 30.0)) {
+  if (
+    (speedKmh < 13.0 && corridorSpeed < 20.0 && refNormal >= 32.0) ||
+    (corridorSpeed < 15.0 && effRatio < 0.38) ||
+    (hasDelay && delaySec >= 240 && (speedKmh < 22.0 || rawRatio < 0.50)) ||
+    (hasDelay && delaySec >= 150 && speedKmh < 14.0)
+  ) {
     return WEIGHT_HEAVY;
   }
-  if (speedKmh < 15.0 && (ratio === null || ratio < 0.45)) {
+
+  if (
+    hasDelay && (
+      (delaySec >= 120 && (speedKmh < 30.0 || rawRatio < 0.68)) ||
+      (delaySec >= 300 && (speedKmh < 38.0 || rawRatio < 0.80))
+    )
+  ) {
     return WEIGHT_SLOW;
   }
+
+  const soloOnTime = neighborCount === 0 && hasDelay && delaySec < 90;
+  if (corridorSpeed < 23.0 && effRatio < 0.56) {
+    if (!soloOnTime || speedKmh < 18.5) {
+      return WEIGHT_SLOW;
+    }
+  }
+
+  if (
+    corridorSpeed < 30.0 ||
+    effRatio < 0.70 ||
+    (hasDelay && delaySec >= 120)
+  ) {
+    return WEIGHT_MODERATE;
+  }
+
   return WEIGHT_NORMAL;
 }
 
@@ -497,9 +458,8 @@ async function fetchFeedBytes(urls, headers) {
   throw new Error(lastError);
 }
 
-async function getBaseline(request, env) {
-  if (cachedBaseline) return cachedBaseline;
-  const p80Map = Object.create(null);
+async function loadRawBaseline(request, env) {
+  if (cachedRawBaseline) return cachedRawBaseline;
 
   if (env && env.ASSETS) {
     try {
@@ -510,19 +470,9 @@ async function getBaseline(request, env) {
         if (buf.byteLength <= MAX_BASELINE_BYTES) {
           const data = JSON.parse(textDecoder.decode(buf));
           if (data && typeof data === "object" && !Array.isArray(data)) {
-            for (const key in data) {
-              const val = data[key];
-              if (typeof val === "number") {
-                p80Map[key] = Number(val.toFixed(1));
-              } else if (Array.isArray(val) && val.length >= 5) {
-                p80Map[key] = Number(percentile(val, 80).toFixed(1));
-              }
-            }
+            cachedRawBaseline = data;
+            return cachedRawBaseline;
           }
-        } else {
-          console.warn(
-            `baseline.json is ${(buf.byteLength / 1048576).toFixed(2)} MB (>1.5 MB limit); falling back to delay scoring`
-          );
         }
       }
     } catch (err) {
@@ -530,8 +480,23 @@ async function getBaseline(request, env) {
     }
   }
 
-  cachedBaseline = p80Map;
-  return cachedBaseline;
+  cachedRawBaseline = Object.create(null);
+  return cachedRawBaseline;
+}
+
+function lookupCellNormalSpeed(rawBaseline, cellKey) {
+  if (cachedP80Baseline[cellKey] !== undefined) {
+    return cachedP80Baseline[cellKey];
+  }
+  const val = rawBaseline[cellKey];
+  let p80 = null;
+  if (typeof val === "number") {
+    p80 = Number(val.toFixed(1));
+  } else if (Array.isArray(val) && val.length >= 5) {
+    p80 = Number(percentile(val, 80).toFixed(1));
+  }
+  cachedP80Baseline[cellKey] = p80;
+  return p80;
 }
 
 function formatEdmontonLabel(date) {
@@ -548,14 +513,14 @@ function formatEdmontonLabel(date) {
 
 async function handleLiveTraffic(request, env) {
   const headers = {
-    "User-Agent": "Mozilla/5.0 (compatible; EdmontonTrafficHeatmap/2.1)",
+    "User-Agent": "Mozilla/5.0 (compatible; EdmontonTrafficHeatmap/2.2)",
     "Accept": "application/x-protobuf, application/octet-stream, */*"
   };
 
-  const [vehBytes, tripBytes, baseline] = await Promise.all([
+  const [vehBytes, tripBytes, rawBaseline] = await Promise.all([
     fetchFeedBytes(VEHICLE_URLS, headers),
     fetchFeedBytes(TRIP_UPDATE_URLS, headers).catch(() => null),
-    getBaseline(request, env)
+    loadRawBaseline(request, env)
   ]);
 
   const rawVehicles = parseVehiclesFeed(vehBytes);
@@ -572,7 +537,8 @@ async function handleLiveTraffic(request, env) {
   const nowMs = now.getTime();
   prunePositionCache(nowMs);
 
-  const vehicles = [];
+  // Pass 1: Resolve effective moving vehicles and lazy-load their cell Road Normal
+  const resolved = [];
   for (let i = 0; i < rawVehicles.length; i++) {
     const v = rawVehicles[i];
     const delaySec = v.tripId && tripDelays.has(v.tripId) ? tripDelays.get(v.tripId) : null;
@@ -582,20 +548,58 @@ async function handleLiveTraffic(request, env) {
     const lat = Number(v.lat.toFixed(5));
     const lon = Number(v.lon.toFixed(5));
     const cellKey = `${lat.toFixed(3)},${lon.toFixed(3)}`;
+    const normalSpeed = lookupCellNormalSpeed(rawBaseline, cellKey);
 
-    const normalSpeed = baseline[cellKey] ?? null;
-    const intensity = calculateCongestion(effectiveSpeedKmh, normalSpeed, delaySec);
-
-    vehicles.push([
+    resolved.push({
       lat,
       lon,
-      intensity,
-      Number(effectiveSpeedKmh.toFixed(1)),
-      v.routeId,
-      v.busId,
+      speedKmh: Number(effectiveSpeedKmh.toFixed(1)),
+      routeId: v.routeId,
+      busId: v.busId,
       normalSpeed,
       delaySec
-    ]);
+    });
+  }
+
+  // Pass 2: Score each bus with ~400 m corridor neighbor consensus
+  const vehicles = new Array(resolved.length);
+  for (let i = 0; i < resolved.length; i++) {
+    const a = resolved[i];
+    let nSum = 0;
+    let nCount = 0;
+
+    for (let j = 0; j < resolved.length; j++) {
+      if (i === j) continue;
+      const b = resolved[j];
+      const dLat = Math.abs(b.lat - a.lat);
+      if (dLat > NEIGHBOR_LAT_DEG) continue;
+      const dLon = Math.abs(b.lon - a.lon);
+      if (dLon > NEIGHBOR_LON_DEG) continue;
+      if ((dLat / NEIGHBOR_LAT_DEG) ** 2 + (dLon / NEIGHBOR_LON_DEG) ** 2 <= 1.0) {
+        nSum += b.speedKmh;
+        nCount++;
+      }
+    }
+
+    const neighborAvg = nCount > 0 ? nSum / nCount : a.speedKmh;
+    const intensity = calculateCorridorCongestion(
+      a.speedKmh,
+      a.normalSpeed,
+      a.delaySec,
+      neighborAvg,
+      nCount
+    );
+
+    vehicles[i] = [
+      a.lat,
+      a.lon,
+      intensity,
+      a.speedKmh,
+      a.routeId,
+      a.busId,
+      a.normalSpeed,
+      a.delaySec
+    ];
   }
 
   const edmFormatter = new Intl.DateTimeFormat("en-US", {
