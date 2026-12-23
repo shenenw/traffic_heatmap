@@ -4,8 +4,8 @@
    Name: pkd
    Description: Edmonton Traffic Heatmap logic — fetches live traffic from
                 /api/live and 24-hour circular history from /api/history,
-                with weighted area hover previews, mobile Full View toggle,
-                and crash-safe CDN / fetch timeouts.
+                with zoom-adaptive screen clustering, weighted area hover
+                previews, mobile Full View toggle, and fetch timeouts.
    ========================================================================== */
 
 const BUS_ZOOM_THRESHOLD = 14;
@@ -13,6 +13,11 @@ const LABEL_ZOOM_THRESHOLD = 15;
 const LIVE_POLL_MS = 60 * 1000;
 const FETCH_TIMEOUT_MS = 12 * 1000;
 const HOVER_RADIUS_PX = 26;
+const CLUSTER_RADIUS_PX = 18; // Screen-pixel radius for zoom-invariant heatmap clustering
+
+const WEIGHT_NORMAL = 0.12;
+const WEIGHT_SLOW = 0.60;
+const WEIGHT_HEAVY = 1.00;
 
 // Southwest & Northeast corners of Edmonton metro area (Anthony Henday ring)
 const EDMONTON_BOUNDS = [
@@ -20,10 +25,13 @@ const EDMONTON_BOUNDS = [
   [53.66, -113.30]
 ];
 
-/* --- Self-contained styling for Area Hover Tooltip & Mobile Full View --- */
+/* --- Self-contained styling for Area Hover Tooltip, Heatmap & Full View --- */
 (function injectAppStyles() {
   const style = document.createElement("style");
   style.textContent = `
+    .leaflet-heatmap-layer {
+      filter: saturate(1.22) contrast(1.06);
+    }
     .leaflet-tooltip.area-hover-tooltip {
       background: rgba(15, 23, 42, 0.94);
       color: #f8fafc;
@@ -65,7 +73,6 @@ const EDMONTON_BOUNDS = [
       border-top: 1px solid rgba(148, 163, 184, 0.18);
       padding-top: 3px;
     }
-    /* Full View mode: hide floating overlays so the entire mobile screen shows the map */
     body.is-full-view .right-stack,
     body.is-full-view #controlPanel {
       opacity: 0 !important;
@@ -98,19 +105,22 @@ L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
   attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
 }).addTo(map);
 
-// Guard L.heatLayer so a blocked third-party CDN never halts app startup
+// maxZoom: 1 prevents Leaflet.heat from dividing weights by 2^(maxZoom - zoom) at overview zooms.
+// minOpacity: 0.05 prevents simpleheat from clamping 0.38 Blue points up into Green.
 const heatLayer = typeof L.heatLayer === "function"
   ? L.heatLayer([], {
-      minOpacity: 0.4,
-      maxZoom: 15,
+      minOpacity: 0.05,
+      maxZoom: 1,
       max: 1.0,
-      radius: 15,
-      blur: 11,
+      radius: 13,
+      blur: 9,
       gradient: {
-        0.12: "#2563eb", // Blue: Normal single-bus flow
-        0.45: "#22c55e", // Green: Busy corridor (multiple normal buses)
-        0.72: "#f97316", // Orange: Slow / delayed traffic
-        0.95: "#dc2626"  // Red: Heavy congestion
+        0.10: "#3b82f6", // Soft blue outer halo
+        0.34: "#2563eb", // Royal Blue: Normal Flow (1–2 normal buses)
+        0.44: "#0284c7", // Ocean Blue: Light pair of normal buses
+        0.55: "#16a34a", // Emerald Green: Busy Corridor (3+ normal buses)
+        0.74: "#f97316", // Vivid Orange: Slow / Delayed
+        0.92: "#dc2626"  // Deep Red: Heavy Congestion
       }
     }).addTo(map)
   : null;
@@ -210,11 +220,11 @@ function fitEdmontonBounds(animate = true) {
 
   if (!isFullView) {
     if (isMobile) {
-      paddingTopLeft = [14, 92];       // Clear top header & Full View button
-      paddingBottomRight = [14, 150];  // Clear bottom Live / History panel
+      paddingTopLeft = [14, 92];
+      paddingBottomRight = [14, 150];
     } else {
       paddingTopLeft = [36, 36];
-      paddingBottomRight = [300, 120]; // Clear right legend stack & bottom panel
+      paddingBottomRight = [300, 120];
     }
   }
 
@@ -251,9 +261,7 @@ async function toggleFullView() {
     if (reqFs && !document.fullscreenElement && !document.webkitFullscreenElement) {
       try {
         await reqFs.call(docEl, { navigationUI: "hide" });
-      } catch (_) {
-        // iOS Safari or restricted webviews: CSS full-view mode handles layout cleanly
-      }
+      } catch (_) {}
     }
   } else {
     const exitFs = document.exitFullscreen || document.webkitExitFullscreen;
@@ -276,20 +284,76 @@ function handleNativeFullscreenChange() {
 document.addEventListener("fullscreenchange", handleNativeFullscreenChange);
 document.addEventListener("webkitfullscreenchange", handleNativeFullscreenChange);
 
-/* --- Congestion Formatting & Normalization --- */
-function normalizeWeight(intensity) {
-  return intensity <= 0.25 ? 0.12 : intensity;
+/* --- Unified Urban Signal-Tolerant Weighting (Live + Legacy 24h KV Slots) --- */
+function calculateUrbanWeight(speedKmh, normalSpeed, delaySec) {
+  const hasNormal = normalSpeed !== null && normalSpeed !== undefined;
+  const hasDelay = delaySec !== null && delaySec !== undefined;
+  const isFreewayCell = hasNormal && normalSpeed >= 65.0;
+  const isCalibrated = hasNormal && normalSpeed >= 15.0;
+  const ratio = isCalibrated ? speedKmh / normalSpeed : null;
+
+  if (isFreewayCell) {
+    if (speedKmh < 30.0 || (ratio < 0.45 && (!hasDelay || delaySec >= 120))) {
+      return WEIGHT_HEAVY;
+    }
+    if (speedKmh < 50.0 || ratio < 0.70) {
+      return WEIGHT_SLOW;
+    }
+    return WEIGHT_NORMAL;
+  }
+
+  if (speedKmh >= 35.0) {
+    if (ratio !== null && ratio < 0.65 && hasDelay && delaySec >= 300) {
+      return WEIGHT_SLOW;
+    }
+    return WEIGHT_NORMAL;
+  }
+
+  if (hasDelay) {
+    if (delaySec < 180) {
+      if (speedKmh < 10.0 && hasNormal && normalSpeed >= 35.0) {
+        return WEIGHT_SLOW;
+      }
+      return WEIGHT_NORMAL;
+    }
+    if (
+      (delaySec >= 300 && (speedKmh < 18.0 || (ratio !== null && ratio < 0.40))) ||
+      (delaySec >= 180 && speedKmh < 12.0)
+    ) {
+      return WEIGHT_HEAVY;
+    }
+    if ((ratio !== null && ratio < 0.65) || (ratio === null && speedKmh < 25.0)) {
+      return WEIGHT_SLOW;
+    }
+    return WEIGHT_NORMAL;
+  }
+
+  if (speedKmh < 10.0 && (!hasNormal || normalSpeed >= 30.0)) {
+    return WEIGHT_HEAVY;
+  }
+  if (speedKmh < 15.0 && (ratio === null || ratio < 0.45)) {
+    return WEIGHT_SLOW;
+  }
+  return WEIGHT_NORMAL;
 }
 
-function congestionColor(intensity) {
-  if (intensity >= 0.85) return "#dc2626";
-  if (intensity >= 0.50) return "#f97316";
+function getVehicleWeight(v) {
+  if (Array.isArray(v) && typeof v[3] === "number" && v.length >= 7) {
+    return calculateUrbanWeight(v[3], v[6], v[7]);
+  }
+  const raw = v[2];
+  return raw <= 0.25 ? WEIGHT_NORMAL : raw;
+}
+
+function congestionColor(weight) {
+  if (weight >= 0.85) return "#dc2626";
+  if (weight >= 0.50) return "#f97316";
   return "#2563eb";
 }
 
-function congestionStatus(intensity) {
-  if (intensity >= 0.85) return "Heavy congestion";
-  if (intensity >= 0.50) return "Slow / delayed";
+function congestionStatus(weight) {
+  if (weight >= 0.85) return "Heavy congestion";
+  if (weight >= 0.50) return "Slow / delayed";
   return "Normal flow";
 }
 
@@ -307,6 +371,128 @@ function getActiveVehicles() {
   }
   const snap = historyData[currentHistoryIndex];
   return snap ? snap.vehicles || [] : [];
+}
+
+/* --- Zoom-Adaptive Screen-Space Heatmap Clustering --- */
+function scoreClusterHeat(count, sevSum, maxSev) {
+  const normalDensityHeat =
+    count === 1 ? 0.38 :
+    count === 2 ? 0.42 :
+    Math.min(0.58, 0.52 + (count - 3) * 0.02);
+
+  if (maxSev <= 0) {
+    // Pure normal traffic: 1-2 buses = Blue (0.38-0.42), 3+ buses = capped Green (0.52-0.58)
+    return normalDensityHeat;
+  }
+
+  const avgSev = sevSum / count;
+  const effectiveSev = 0.70 * avgSev + 0.30 * maxSev;
+  const congestionHeat = 0.42 + 0.56 * Math.pow(effectiveSev, 0.68);
+  return Math.min(0.99, Math.max(normalDensityHeat, congestionHeat));
+}
+
+function buildClusteredHeatPoints(vehicles) {
+  if (!vehicles.length) return [];
+
+  const zoom = map.getZoom();
+  const radiusSq = CLUSTER_RADIUS_PX * CLUSTER_RADIUS_PX;
+  const minSepSq = 14 * 14;
+
+  // Project vehicles to zoom-level world pixels and sort congested buses first so jams anchor clusters
+  const items = new Array(vehicles.length);
+  for (let i = 0; i < vehicles.length; i++) {
+    const v = vehicles[i];
+    const weight = getVehicleWeight(v);
+    const sev = weight >= 0.85 ? 1.0 : weight >= 0.50 ? 0.6 : 0.0;
+    const pt = map.project([v[0], v[1]], zoom);
+    items[i] = { lat: v[0], lon: v[1], px: pt.x, py: pt.y, sev };
+  }
+  items.sort((a, b) => b.sev - a.sev);
+
+  const clusters = [];
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    let bestIdx = -1;
+    let bestDistSq = radiusSq;
+
+    for (let j = 0; j < clusters.length; j++) {
+      const c = clusters[j];
+      const dx = it.px - c.px;
+      const dy = it.py - c.py;
+      const dSq = dx * dx + dy * dy;
+      if (dSq <= bestDistSq) {
+        bestDistSq = dSq;
+        bestIdx = j;
+      }
+    }
+
+    if (bestIdx >= 0) {
+      const c = clusters[bestIdx];
+      c.count++;
+      c.latSum += it.lat;
+      c.lonSum += it.lon;
+      c.pxSum += it.px;
+      c.pySum += it.py;
+      c.px = c.pxSum / c.count;
+      c.py = c.pySum / c.count;
+      c.sevSum += it.sev;
+      if (it.sev > c.maxSev) c.maxSev = it.sev;
+    } else {
+      clusters.push({
+        count: 1,
+        latSum: it.lat,
+        lonSum: it.lon,
+        pxSum: it.px,
+        pySum: it.py,
+        px: it.px,
+        py: it.py,
+        sevSum: it.sev,
+        maxSev: it.sev
+      });
+    }
+  }
+
+  // Secondary pass: merge any centroids that drifted closer than 14px so Leaflet.heat never double-sums
+  for (let i = 0; i < clusters.length; i++) {
+    const a = clusters[i];
+    if (!a) continue;
+    for (let j = i + 1; j < clusters.length; j++) {
+      const b = clusters[j];
+      if (!b) continue;
+      const dx = a.px - b.px;
+      const dy = a.py - b.py;
+      if (dx * dx + dy * dy < minSepSq) {
+        a.count += b.count;
+        a.latSum += b.latSum;
+        a.lonSum += b.lonSum;
+        a.pxSum += b.pxSum;
+        a.pySum += b.pySum;
+        a.px = a.pxSum / a.count;
+        a.py = a.pySum / a.count;
+        a.sevSum += b.sevSum;
+        if (b.maxSev > a.maxSev) a.maxSev = b.maxSev;
+        clusters[j] = null;
+      }
+    }
+  }
+
+  const points = [];
+  for (let i = 0; i < clusters.length; i++) {
+    const c = clusters[i];
+    if (!c) continue;
+    points.push([
+      c.latSum / c.count,
+      c.lonSum / c.count,
+      scoreClusterHeat(c.count, c.sevSum, c.maxSev)
+    ]);
+  }
+  return points;
+}
+
+function updateHeatmapLayer() {
+  if (!heatLayer) return;
+  const vehicles = getActiveVehicles();
+  heatLayer.setLatLngs(buildClusteredHeatPoints(vehicles));
 }
 
 /* --- Weighted Area Hover Preview & Click-to-Zoom (Zoom < 14) --- */
@@ -371,16 +557,16 @@ function computeNearbySummary(latlng, containerPoint) {
 
     const dist = Math.sqrt(distSq);
     const proxWeight = Math.max(0.15, 1 - dist / HOVER_RADIUS_PX);
-    const busIntensity = normalizeWeight(v[2]);
+    const busWeight = getVehicleWeight(v);
     const speed = v[3];
     const normalSpeed = v[6];
     const delaySec = v[7];
 
     count++;
-    if (busIntensity >= 0.50) delayedCount++;
+    if (busWeight >= 0.50) delayedCount++;
 
     wSum += proxWeight;
-    weightedIntensitySum += proxWeight * busIntensity;
+    weightedIntensitySum += proxWeight * busWeight;
     weightedSpeedSum += proxWeight * speed;
     centerLatSum += proxWeight * v[0];
     centerLonSum += proxWeight * v[1];
@@ -403,16 +589,16 @@ function computeNearbySummary(latlng, containerPoint) {
   const avgDelaySec = delayWSum > 0 ? weightedDelaySum / delayWSum : null;
 
   let statusLabel = "Normal flow";
-  let badgeColor = "#3b82f6";
-  if (avgWeight >= 0.80) {
+  let badgeColor = "#2563eb";
+  if (avgWeight >= 0.78) {
     statusLabel = "Heavy congestion";
     badgeColor = "#dc2626";
-  } else if (avgWeight >= 0.42) {
+  } else if (avgWeight >= 0.36) {
     statusLabel = "Slow / delayed";
     badgeColor = "#f97316";
-  } else if (count >= 3 && delayedCount === 0) {
+  } else if (count >= 3) {
     statusLabel = "Busy corridor (Normal flow)";
-    badgeColor = "#22c55e";
+    badgeColor = "#16a34a";
   }
 
   return {
@@ -542,11 +728,12 @@ function renderBusMarkers() {
   }
   const showPermanentLabels = zoom >= LABEL_ZOOM_THRESHOLD;
 
-  vehicles.forEach(([lat, lon, rawIntensity, speed, route, busId, normalSpeed = null, delaySec = null]) => {
-    const intensity = normalizeWeight(rawIntensity);
+  vehicles.forEach((v) => {
+    const [lat, lon, , speed, route, busId, normalSpeed = null, delaySec = null] = v;
+    const weight = getVehicleWeight(v);
     const marker = L.circleMarker([lat, lon], {
       radius: zoom >= 15 ? 7 : 5,
-      fillColor: congestionColor(intensity),
+      fillColor: congestionColor(weight),
       color: "#ffffff",
       weight: 1.5,
       opacity: 1,
@@ -566,7 +753,7 @@ function renderBusMarkers() {
     } else {
       const normalShort = normalSpeed !== null ? ` vs ~${Math.round(normalSpeed)}` : "";
       marker.bindTooltip(
-        `Route ${route} • ${speed} km/h${normalShort} (${delayText} • wt ${intensity.toFixed(2)})`,
+        `Route ${route} • ${speed} km/h${normalShort} (${delayText} • wt ${weight.toFixed(2)})`,
         {
           direction: "top",
           offset: [0, -4]
@@ -578,7 +765,7 @@ function renderBusMarkers() {
       `<strong>Route ${route}</strong> (Bus #${busId})<br>` +
       `Speed: <strong>${speed} km/h</strong> (Road normal: ${normalText})<br>` +
       `Schedule: <strong>${delayText}</strong><br>` +
-      `Weight: <strong>${intensity.toFixed(2)}</strong> (${congestionStatus(intensity)})`
+      `Weight: <strong>${weight.toFixed(2)}</strong> (${congestionStatus(weight)})`
     );
 
     marker.addTo(busLayer);
@@ -587,10 +774,7 @@ function renderBusMarkers() {
 
 function renderCurrentState() {
   const vehicles = getActiveVehicles();
-  if (heatLayer) {
-    const heatPoints = vehicles.map((v) => [v[0], v[1], normalizeWeight(v[2])]);
-    heatLayer.setLatLngs(heatPoints);
-  }
+  updateHeatmapLayer();
 
   const avgSpeed = vehicles.length
     ? (vehicles.reduce((sum, v) => sum + v[3], 0) / vehicles.length).toFixed(1)
@@ -746,6 +930,7 @@ if (refreshBtn) {
 }
 
 map.on("zoomend", () => {
+  updateHeatmapLayer();
   renderBusMarkers();
 });
 
