@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <!--
   File: public/principle.html
-  Date: December 21, 2026
+  Date: December 23, 2026
   Name: pkd
   Description: Visitor-friendly explanation of how the Edmonton Traffic Heatmap
                turns live ETS bus telemetry into urban congestion insights.
@@ -22,7 +22,7 @@
       --subtle: #94a3b8;
       --accent: #38bdf8;
       --blue: #2563eb;
-      --green: #22c55e;
+      --green: #16a34a;
       --orange: #f97316;
       --red: #dc2626;
     }
@@ -134,7 +134,7 @@
 
     .color-item {
       display: grid;
-      grid-template-columns: 150px 1fr;
+      grid-template-columns: 155px 1fr;
       gap: 12px;
       align-items: start;
       background: var(--card-alt);
@@ -211,79 +211,82 @@
     <header>
       <h1>How the Edmonton Traffic Heatmap Works</h1>
       <p class="lead">
-        Instead of road sensors or cameras, this map uses hundreds of active Edmonton Transit Service (ETS) buses as live roving traffic probes across the city.
+        Instead of road sensors or traffic cameras, this map uses hundreds of active Edmonton Transit Service (ETS) buses as live roving traffic sensors across the city.
       </p>
     </header>
 
     <section class="card">
       <h2>1. Buses as Live Traffic Sensors (GTFS-Realtime)</h2>
       <p>
-        Every few seconds, ETS broadcasts the GPS location, instantaneous speed, and schedule status of active buses using an open public transit format called <span class="term">GTFS-Realtime (GTFS-RT)</span> — specifically two live feeds: <code>VehiclePositions</code> (where each bus is and how fast it is moving) and <code>TripUpdates</code> (how many minutes early or late each bus is running).
+        Every few seconds, ETS broadcasts the GPS location, instantaneous speed, and schedule status of active buses using an open public transit standard called <span class="term">GTFS-Realtime (GTFS-RT)</span> — specifically two live feeds: <code>VehiclePositions</code> (where each bus is and how fast it is moving) and <code>TripUpdates</code> (how many minutes early or late each bus is running).
       </p>
       <p>
-        When buses bog down along a corridor, general traffic on that road is almost always slowing down too. The challenge is telling the difference between a real traffic jam and a bus simply doing bus things.
+        When buses bog down along a corridor, general traffic on that road is usually slowing down too. The key is separating real road congestion from routine bus stops and red lights.
       </p>
     </section>
 
     <section class="card">
       <h2>2. What "Road Normal" Means (80th-Percentile Baseline)</h2>
       <p>
-        Driving 45 km/h is brisk on Jasper Avenue, normal on a neighbourhood arterial, and backed up on Whitemud Drive. Using one fixed speed limit for the whole city would make downtown look permanently jammed.
+        Driving 45 km/h is brisk on Jasper Avenue, normal on a neighbourhood arterial, and backed up on Whitemud Drive. Using a single city-wide speed threshold would make downtown look permanently jammed.
       </p>
       <p>
-        Instead, the system divides Edmonton's roads into small <span class="term">~100 m × 100 m grid cells</span> and learns each block's own <span class="term">Road Normal</span> using the <span class="term">80th-percentile cruising speed</span> of moving buses recorded there over time:
+        Instead, the system divides Edmonton's road network into <span class="term">~100 m × 100 m grid cells</span> and learns each block's own <span class="term">Road Normal</span> from the <span class="term">80th-percentile cruising speed</span> of moving buses recorded there over time:
       </p>
       <div class="callout">
-        <strong>In plain English:</strong> Imagine recording 100 bus speeds on one specific block from slowest to fastest. Speed #80 represents how fast buses cruise on that exact stretch when lights are green and lanes are clear — typically <strong>35–55 km/h</strong> on city streets and <strong>70–90 km/h</strong> on freeways like Anthony Henday Drive or Whitemud Drive.
+        <strong>In plain English:</strong> If you lined up 100 bus speed readings on one specific block from slowest to fastest, reading #80 reflects how fast buses cruise on that stretch when traffic lights are green and lanes are clear — typically <strong>35–55 km/h</strong> on city streets and <strong>70–90 km/h</strong> on freeways like Anthony Henday Drive or Whitemud Drive.
       </div>
     </section>
 
     <section class="card">
       <h2>3. Why Red Lights Don't Turn the Map Orange</h2>
       <p>
-        In normal city driving, you might cruise at 50–60 km/h for several blocks and then slow down or stop for a red light. If the map judged traffic by speed alone, every intersection in Edmonton would flash orange or red all day.
+        In normal city driving, you might cruise at 50–60 km/h for a few blocks and then slow down for a red light. Judging traffic by instantaneous speed alone would paint almost every intersection orange all day.
       </p>
       <p>
-        To fix this, the map combines <span class="term">speed vs. Road Normal</span> with <span class="term">schedule adherence (delay confirmation)</span>:
+        To prevent false alarms, the map pairs <span class="term">speed vs. Road Normal</span> with <span class="term">schedule adherence (delay confirmation)</span>:
       </p>
       <ul class="steps">
         <li>
-          <span class="term">On-time city slowdowns stay Blue:</span> ETS schedules already build in time for normal red lights and passenger stops. On city streets, if a bus slows below 35 km/h for an intersection but is still on schedule (less than 3 minutes late), it is scored as normal urban traffic.
+          <span class="term">On-time city slowdowns stay Blue:</span> ETS schedules already allow time for normal red lights and passenger boarding. On city streets, if a bus slows below 35 km/h for an intersection while running on time (less than 3 minutes late), it continues to score as normal urban flow.
         </li>
         <li>
-          <span class="term">Real delays trigger Orange and Red:</span> When road congestion holds buses back across multiple lights, schedule delay builds up. Slow speed <em>plus</em> running 3 to 5+ minutes behind schedule confirms real congestion.
+          <span class="term">Sustained delays trigger Orange and Red:</span> When road congestion holds traffic back across multiple signal cycles, schedule delay accumulates. Low speed <em>plus</em> running 3 to 5+ minutes late confirms genuine congestion.
         </li>
         <li>
-          <span class="term">Freeways react immediately:</span> Freeways (cells with a Road Normal of 65 km/h or higher) don't have traffic lights or bus stops in live lanes, so sharp speed drops below 50 km/h show up right away without waiting for schedule delay.
+          <span class="term">Freeways react immediately:</span> Freeways (cells with a Road Normal of 65 km/h or higher) have no traffic lights or mid-lane stops, so sharp drops below 50 km/h register right away without waiting for schedule delay.
         </li>
       </ul>
     </section>
 
     <section class="card">
-      <h2>4. What the Map Colors &amp; Weights Mean</h2>
+      <h2>4. Map Colors &amp; Zoom-Adaptive Clustering</h2>
       <p>
-        Each active bus receives a <span class="term">congestion weight</span> between <code>0.12</code> and <code>1.00</code>. On the overview map, nearby buses blend smoothly into a heatmap:
+        Standard heatmaps simply add overlapping points together — which can make 10 on-time buses downtown look like an "orange traffic jam" when zoomed out, or wash out a single congested corridor.
+      </p>
+      <p>
+        To keep colors accurate at every zoom level, the map uses <span class="term">zoom-adaptive screen clustering</span>: nearby buses within a small pixel radius are grouped before rendering so multiple normal buses cap out at Green, while true delays shine through clearly as Orange or Red even on the city-wide overview.
       </p>
 
       <div class="color-grid">
         <div class="color-item">
           <span class="badge"><span class="dot" style="background:var(--blue);"></span>Normal Flow</span>
           <div>
-            <strong>Weight 0.12</strong> — Cruising at 35+ km/h on city streets (or 70%+ of freeway normal), or slowing briefly for a red light/stop while running on time (&lt; 3 min late).
+            <strong>Weight 0.12 (1–2 Normal Buses)</strong> — Cruising at 35+ km/h on city streets (or 70%+ of freeway normal), or pausing briefly for a red light while running on schedule (&lt; 3 min late).
           </div>
         </div>
 
         <div class="color-item">
           <span class="badge"><span class="dot" style="background:var(--green);"></span>Busy Corridor</span>
           <div>
-            <strong>Overlapping Normal Buses</strong> — Multiple on-time buses travelling close together on high-frequency avenues (such as Jasper Ave, Whyte Ave, or 97 Street). Traffic is dense, not jammed.
+            <strong>3+ Normal Buses Together</strong> — High-frequency avenues (such as Jasper Ave, Whyte Ave, or 97 Street) with several on-time buses moving normally. Traffic is busy, not backed up.
           </div>
         </div>
 
         <div class="color-item">
           <span class="badge"><span class="dot" style="background:var(--orange);"></span>Slow / Delayed</span>
           <div>
-            <strong>Weight 0.60</strong> — City bus moving under 65% of Road Normal <em>and</em> 3+ minutes late (or freeway flow dropping under 50 km/h).
+            <strong>Weight 0.60</strong> — City bus moving under 65% of Road Normal <em>and</em> 3+ minutes late, or freeway traffic dropping under 50 km/h.
           </div>
         </div>
 
@@ -299,14 +302,14 @@
     <section class="card">
       <h2>5. Filtering Out Parked Buses &amp; Transit Centres</h2>
       <p>
-        At any moment, nearly half of ETS buses report speeds under 7 km/h because they are laying over at a transit centre or boarding riders. Before any bus appears on the map, a <span class="term">5-stage filtering pipeline</span> cleans the feed:
+        At any given moment, roughly half of ETS buses report speeds under 7 km/h because they are laying over at a transit centre or boarding passengers. A <span class="term">5-stage filtering pipeline</span> removes non-traffic stops before plotting:
       </p>
       <ol class="steps">
-        <li><span class="term">GPS Spike Cutoff:</span> Discards hardware glitches reporting speeds over 110 km/h.</li>
-        <li><span class="term">Active Cruisers:</span> Buses moving at 7 km/h or faster pass straight through to scoring.</li>
-        <li><span class="term">Terminal Layover Exclusion:</span> Drops stopped buses waiting at their very first stop ( transit hub layovers), buses explicitly flagged <code>STOPPED_AT</code>, or out-of-service trips over 30 minutes late.</li>
-        <li><span class="term">Short-Window Movement Check (Haversine Distance):</span> For mid-route buses under 7 km/h, the server compares current GPS coordinates to the bus's position 45–240 seconds earlier. If it moved less than 50 metres, it is parked and hidden; if it moved 50+ metres, its multi-minute rolling average speed is used.</li>
-        <li><span class="term">Baseline &amp; Delay Scoring:</span> Compares effective speed against the block's learned Road Normal and live schedule delay.</li>
+        <li><span class="term">GPS Spike Cutoff:</span> Drops hardware glitches reporting speeds over 110 km/h.</li>
+        <li><span class="term">Active Cruisers:</span> Buses moving at 7 km/h or faster pass directly to scoring.</li>
+        <li><span class="term">Terminal Layover Exclusion:</span> Excludes stopped buses waiting at their first route stop (transit centre layovers), buses marked <code>STOPPED_AT</code>, or stale trips over 30 minutes late.</li>
+        <li><span class="term">Short-Window Movement Check (Haversine Distance):</span> For mid-route buses under 7 km/h, the server compares current GPS coordinates against the bus's position 45–240 seconds earlier. If it moved less than 50 metres, it is parked and hidden; if it moved 50+ metres, its multi-minute rolling speed is scored.</li>
+        <li><span class="term">Baseline &amp; Delay Scoring:</span> Compares effective speed against the block's Road Normal and live schedule delay.</li>
       </ol>
     </section>
 
@@ -314,13 +317,13 @@
       <h2>6. Exploring the Map: Hover Previews, Zoom &amp; 24h Playback</h2>
       <ul class="steps">
         <li>
-          <span class="term">Area Hover Preview (Zoom &lt; 14):</span> Move your mouse over any coloured corridor to see a <span class="term">distance-weighted average</span> of the buses underneath your cursor — showing average congestion weight, average speed vs. Road Normal, and schedule status before you click to zoom in.
+          <span class="term">Area Hover Preview (Zoom &lt; 14):</span> Hover over any coloured corridor on desktop to view a <span class="term">distance-weighted average</span> of the buses beneath your cursor — including average weight, speed vs. Road Normal, and schedule delay — or click to zoom straight in.
         </li>
         <li>
-          <span class="term">Individual Bus Inspection (Zoom 14+):</span> Zooming in reveals individual colour-coded bus dots with route numbers, speeds, and exact delays.
+          <span class="term">Individual Bus Inspection (Zoom 14+):</span> Zooming in reveals individual colour-coded bus markers with route numbers, speeds, and exact delays.
         </li>
         <li>
-          <span class="term">Live Edge &amp; 24-Hour Circular Buffer:</span> A serverless <span class="term">Cloudflare Worker</span> decodes the live binary Protobuf feeds on demand, while an automated 30-minute background task (<span class="term">Cron Trigger</span>) records a rolling 48-snapshot (24-hour) history in <span class="term">Cloudflare KV</span> so you can replay rush hours and winter storm slowdowns.
+          <span class="term">Live Edge &amp; 24-Hour Circular Buffer:</span> A serverless <span class="term">Cloudflare Worker</span> decodes the live binary Protobuf feeds on demand, while an automated 30-minute <span class="term">Cron Trigger</span> saves a rolling 48-snapshot (24-hour) history in <span class="term">Cloudflare KV</span> so you can replay rush hours and winter weather slowdowns anytime.
         </li>
       </ul>
     </section>
