@@ -12,7 +12,7 @@
   <title>Edmonton Traffic Heatmap</title>
 
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css" />
-  <link rel="stylesheet" href="style.css?v=10" />
+  <link rel="stylesheet" href="style.css?v=11" />
 
   <script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/leaflet.heat@0.2.0/dist/leaflet-heat.js"></script>
@@ -75,22 +75,22 @@
         <div class="gradient-bar"></div>
         <div class="legend-row">
           <span><span class="swatch" style="background:#dc2626;"></span>Heavy Congestion</span>
-          <strong>&lt; 40% normal &amp; 5m+ late</strong>
+          <strong>&lt; 15 km/h or 4m+ late</strong>
         </div>
         <div class="legend-row">
-          <span><span class="swatch" style="background:#f97316;"></span>Slow / Delayed</span>
-          <strong>&lt; 65% normal &amp; 3m+ late</strong>
+          <span><span class="swatch" style="background:#f97316;"></span>Slow / Peak Traffic</span>
+          <strong>&lt; 23 km/h or 2m+ late</strong>
         </div>
         <div class="legend-row">
-          <span><span class="swatch" style="background:#16a34a;"></span>Busy Corridor</span>
-          <strong>3+ normal buses</strong>
+          <span><span class="swatch" style="background:#16a34a;"></span>Moderate / Busy</span>
+          <strong>23–30 km/h or 3+ buses</strong>
         </div>
         <div class="legend-row">
           <span><span class="swatch" style="background:#2563eb;"></span>Normal Flow</span>
-          <strong>≥ 35 km/h or on time</strong>
+          <strong>≥ 30 km/h &amp; on time</strong>
         </div>
         <div class="legend-note">
-          <strong>Road Normal:</strong> Each ~100 m segment's learned cruising speed (~35–55 km/h city, ~70–90 km/h freeway). Brief red-light slows stay normal if &lt; 3 min late.
+          <strong>Road Normal:</strong> Each ~100 m block's clear cruising speed (~35–55 km/h city, ~70–90 km/h freeway). Nearby buses (~400 m) are checked together so rush-hour slowdowns show up without single red lights triggering false jams.
         </div>
         <div class="legend-note" id="zoomHint">
           Hover heatmap for area average, or click / zoom 14+ for buses.
@@ -99,6 +99,6 @@
     </div>
   </div>
 
-  <script src="app.js?v=10"></script>
+  <script src="app.js?v=11"></script>
 </body>
 </html>
