@@ -1,25 +1,27 @@
 /* ==========================================================================
    File: public/app.js
-   Date: December 21, 2026
+   Date: December 23, 2026
    Name: pkd
    Description: Edmonton Traffic Heatmap logic — fetches live traffic from
                 /api/live and 24-hour circular history from /api/history,
-                with weighted area hover previews and click-to-zoom.
+                with weighted area hover previews, mobile Full View toggle,
+                and crash-safe CDN / fetch timeouts.
    ========================================================================== */
 
 const BUS_ZOOM_THRESHOLD = 14;
 const LABEL_ZOOM_THRESHOLD = 15;
 const LIVE_POLL_MS = 60 * 1000;
-const HOVER_RADIUS_PX = 26; // Matches heatmap visual radius + blur
+const FETCH_TIMEOUT_MS = 12 * 1000;
+const HOVER_RADIUS_PX = 26;
 
-// Southwest & Northeast corners of Edmonton metro area
+// Southwest & Northeast corners of Edmonton metro area (Anthony Henday ring)
 const EDMONTON_BOUNDS = [
   [53.40, -113.71],
   [53.66, -113.30]
 ];
 
-/* --- Self-contained styling for Area Hover Summary Tooltip --- */
-(function injectHoverStyles() {
+/* --- Self-contained styling for Area Hover Tooltip & Mobile Full View --- */
+(function injectAppStyles() {
   const style = document.createElement("style");
   style.textContent = `
     .leaflet-tooltip.area-hover-tooltip {
@@ -63,13 +65,32 @@ const EDMONTON_BOUNDS = [
       border-top: 1px solid rgba(148, 163, 184, 0.18);
       padding-top: 3px;
     }
+    /* Full View mode: hide floating overlays so the entire mobile screen shows the map */
+    body.is-full-view .right-stack,
+    body.is-full-view #controlPanel {
+      opacity: 0 !important;
+      pointer-events: none !important;
+      transform: translateY(8px);
+      transition: opacity 0.2s ease, transform 0.2s ease;
+    }
+    #fullscreenBtn {
+      z-index: 1200 !important;
+      cursor: pointer;
+    }
+    body.is-full-view #fullscreenBtn {
+      background: #0f172a !important;
+      color: #f8fafc !important;
+      border-color: rgba(56, 189, 248, 0.5) !important;
+    }
   `;
   document.head.appendChild(style);
 })();
 
 const map = L.map("map", {
   center: [53.5461, -113.4938],
-  zoom: 11
+  zoom: 11,
+  zoomSnap: 0.25,
+  zoomDelta: 0.5
 });
 
 L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
@@ -77,25 +98,33 @@ L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
   attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
 }).addTo(map);
 
-const heatLayer = L.heatLayer([], {
-  minOpacity: 0.4,
-  maxZoom: 15,
-  max: 1.0,
-  radius: 15,
-  blur: 11,
-  gradient: {
-    0.12: "#2563eb", // Blue: Normal single-bus flow
-    0.45: "#22c55e", // Green: Busy corridor (multiple normal buses)
-    0.72: "#f97316", // Orange: Slow / delayed traffic
-    0.95: "#dc2626"  // Red: Heavy congestion
-  }
-}).addTo(map);
+// Guard L.heatLayer so a blocked third-party CDN never halts app startup
+const heatLayer = typeof L.heatLayer === "function"
+  ? L.heatLayer([], {
+      minOpacity: 0.4,
+      maxZoom: 15,
+      max: 1.0,
+      radius: 15,
+      blur: 11,
+      gradient: {
+        0.12: "#2563eb", // Blue: Normal single-bus flow
+        0.45: "#22c55e", // Green: Busy corridor (multiple normal buses)
+        0.72: "#f97316", // Orange: Slow / delayed traffic
+        0.95: "#dc2626"  // Red: Heavy congestion
+      }
+    }).addTo(map)
+  : null;
+
+if (!heatLayer) {
+  console.warn("Leaflet.heat plugin unavailable; falling back to bus markers.");
+}
 
 const busLayer = L.layerGroup().addTo(map);
 
 let currentMode = "live"; // "live" | "history"
 let liveTimer = null;
 let playTimer = null;
+let isFullView = false;
 
 let liveData = null;
 let historyData = [];
@@ -120,12 +149,33 @@ const fullscreenBtn = document.getElementById("fullscreenBtn");
 const legendPanel = document.getElementById("legendPanel");
 const legendToggle = document.getElementById("legendToggle");
 
+/* --- Fetch Helper with Universal Timeout --- */
+async function fetchJsonWithTimeout(url, timeoutMs = FETCH_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timerId = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      cache: "no-store",
+      signal: controller.signal
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      throw new Error("Request timed out");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timerId);
+  }
+}
+
 /* --- Mobile vs. Desktop Device Detection & Adaptive Legend --- */
 let activeDeviceType = null;
 
 function detectDeviceType() {
   const uaMobile =
-    navigator.userAgentData?.mobile === true ||
+    Boolean(navigator.userAgentData && navigator.userAgentData.mobile) ||
     /Android|iPhone|iPod|Windows Phone|Mobile/i.test(navigator.userAgent);
   const coarsePhoneOrSmallTablet =
     window.matchMedia("(pointer: coarse)").matches &&
@@ -152,16 +202,89 @@ function syncDeviceLayout() {
   }
 }
 
+/* --- UI-Aware Bounds Fitting & Full View Mode --- */
+function fitEdmontonBounds(animate = true) {
+  const isMobile = document.body.dataset.device === "mobile";
+  let paddingTopLeft = [20, 20];
+  let paddingBottomRight = [20, 20];
+
+  if (!isFullView) {
+    if (isMobile) {
+      paddingTopLeft = [14, 92];       // Clear top header & Full View button
+      paddingBottomRight = [14, 150];  // Clear bottom Live / History panel
+    } else {
+      paddingTopLeft = [36, 36];
+      paddingBottomRight = [300, 120]; // Clear right legend stack & bottom panel
+    }
+  }
+
+  map.fitBounds(EDMONTON_BOUNDS, {
+    paddingTopLeft,
+    paddingBottomRight,
+    animate
+  });
+}
+
+function applyFullViewState(active) {
+  isFullView = active;
+  document.body.classList.toggle("is-full-view", active);
+  if (fullscreenBtn) {
+    fullscreenBtn.textContent = active ? "✕ Exit Full View" : "⛶ Full View";
+    fullscreenBtn.setAttribute("aria-pressed", String(active));
+  }
+  if (document.body.dataset.device === "mobile") {
+    setLegendCollapsed(true);
+  }
+  setTimeout(() => {
+    map.invalidateSize({ animate: false });
+    fitEdmontonBounds(true);
+  }, 80);
+}
+
+async function toggleFullView() {
+  const nextState = !isFullView;
+  const docEl = document.documentElement;
+
+  if (nextState) {
+    applyFullViewState(true);
+    const reqFs = docEl.requestFullscreen || docEl.webkitRequestFullscreen;
+    if (reqFs && !document.fullscreenElement && !document.webkitFullscreenElement) {
+      try {
+        await reqFs.call(docEl, { navigationUI: "hide" });
+      } catch (_) {
+        // iOS Safari or restricted webviews: CSS full-view mode handles layout cleanly
+      }
+    }
+  } else {
+    const exitFs = document.exitFullscreen || document.webkitExitFullscreen;
+    if (exitFs && (document.fullscreenElement || document.webkitFullscreenElement)) {
+      try {
+        await exitFs.call(document);
+      } catch (_) {}
+    }
+    applyFullViewState(false);
+  }
+}
+
+function handleNativeFullscreenChange() {
+  const fsActive = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+  if (!fsActive && isFullView) {
+    applyFullViewState(false);
+  }
+}
+
+document.addEventListener("fullscreenchange", handleNativeFullscreenChange);
+document.addEventListener("webkitfullscreenchange", handleNativeFullscreenChange);
+
 /* --- Congestion Formatting & Normalization --- */
 function normalizeWeight(intensity) {
-  // Map legacy 0.20 normal weights in older 24h KV slots to 0.12
   return intensity <= 0.25 ? 0.12 : intensity;
 }
 
 function congestionColor(intensity) {
-  if (intensity >= 0.85) return "#dc2626"; // Red
-  if (intensity >= 0.50) return "#f97316"; // Orange
-  return "#2563eb";                        // Blue
+  if (intensity >= 0.85) return "#dc2626";
+  if (intensity >= 0.50) return "#f97316";
+  return "#2563eb";
 }
 
 function congestionStatus(intensity) {
@@ -181,10 +304,9 @@ function formatDelay(delaySec) {
 function getActiveVehicles() {
   if (currentMode === "live") {
     return liveData ? liveData.vehicles || [] : [];
-  } else {
-    const snap = historyData[currentHistoryIndex];
-    return snap ? snap.vehicles || [] : [];
   }
+  const snap = historyData[currentHistoryIndex];
+  return snap ? snap.vehicles || [] : [];
 }
 
 /* --- Weighted Area Hover Preview & Click-to-Zoom (Zoom < 14) --- */
@@ -248,7 +370,6 @@ function computeNearbySummary(latlng, containerPoint) {
     if (distSq > maxDistSq) continue;
 
     const dist = Math.sqrt(distSq);
-    // Proximity kernel: closer buses under cursor carry higher weight
     const proxWeight = Math.max(0.15, 1 - dist / HOVER_RADIUS_PX);
     const busIntensity = normalizeWeight(v[2]);
     const speed = v[3];
@@ -373,8 +494,15 @@ map.on("click", (e) => {
 });
 
 syncDeviceLayout();
+if (document.body.dataset.device === "mobile") {
+  fitEdmontonBounds(false);
+}
+
 window.addEventListener("resize", syncDeviceLayout);
-window.addEventListener("orientationchange", syncDeviceLayout);
+window.addEventListener("orientationchange", () => {
+  syncDeviceLayout();
+  setTimeout(() => map.invalidateSize(), 120);
+});
 
 if (legendToggle) {
   legendToggle.addEventListener("click", () => {
@@ -397,17 +525,21 @@ function renderBusMarkers() {
   const zoom = map.getZoom();
   const isMobile = document.body.dataset.device === "mobile";
 
-  if (zoom < BUS_ZOOM_THRESHOLD) {
-    zoomHint.textContent = isMobile
-      ? "Zoom 14+ for individual bus speeds."
-      : "Hover heatmap for area average, or click / zoom 14+ for buses.";
+  if (zoom < BUS_ZOOM_THRESHOLD && heatLayer) {
+    if (zoomHint) {
+      zoomHint.textContent = isMobile
+        ? "Zoom 14+ for individual bus speeds."
+        : "Hover heatmap for area average, or click / zoom 14+ for buses.";
+    }
     return;
   }
 
   hideAreaTooltip();
-  zoomHint.textContent = isMobile
-    ? "Tap any bus dot for details."
-    : "Showing individual buses. Hover or click any dot for details.";
+  if (zoomHint) {
+    zoomHint.textContent = isMobile
+      ? "Tap any bus dot for details."
+      : "Showing individual buses. Hover or click any dot for details.";
+  }
   const showPermanentLabels = zoom >= LABEL_ZOOM_THRESHOLD;
 
   vehicles.forEach(([lat, lon, rawIntensity, speed, route, busId, normalSpeed = null, delaySec = null]) => {
@@ -455,8 +587,10 @@ function renderBusMarkers() {
 
 function renderCurrentState() {
   const vehicles = getActiveVehicles();
-  const heatPoints = vehicles.map((v) => [v[0], v[1], normalizeWeight(v[2])]);
-  heatLayer.setLatLngs(heatPoints);
+  if (heatLayer) {
+    const heatPoints = vehicles.map((v) => [v[0], v[1], normalizeWeight(v[2])]);
+    heatLayer.setLatLngs(heatPoints);
+  }
 
   const avgSpeed = vehicles.length
     ? (vehicles.reduce((sum, v) => sum + v[3], 0) / vehicles.length).toFixed(1)
@@ -464,7 +598,13 @@ function renderCurrentState() {
 
   if (currentMode === "live") {
     liveTimeLabel.textContent = liveData ? liveData.label : "Fetching live ETS traffic…";
-    liveStatsLabel.textContent = liveData ? `${vehicles.length} moving buses • avg ${avgSpeed} km/h` : "";
+    if (!liveData) {
+      liveStatsLabel.textContent = "";
+    } else if (vehicles.length === 0) {
+      liveStatsLabel.textContent = "0 moving buses (overnight service break • check 24h History)";
+    } else {
+      liveStatsLabel.textContent = `${vehicles.length} moving buses • avg ${avgSpeed} km/h`;
+    }
   } else {
     const snap = historyData[currentHistoryIndex];
     if (snap) {
@@ -482,16 +622,15 @@ async function fetchLiveTraffic() {
     refreshBtn.textContent = "Updating…";
   }
   try {
-    const res = await fetch(`/api/live?t=${Date.now()}`, { cache: "no-store" });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const snap = await res.json();
+    const snap = await fetchJsonWithTimeout(`/api/live?t=${Date.now()}`);
     if (snap.error) throw new Error(snap.error);
     liveData = snap;
     if (currentMode === "live") renderCurrentState();
   } catch (err) {
     console.error("Live traffic failed:", err);
     if (currentMode === "live" && !liveData) {
-      liveTimeLabel.textContent = "Unable to reach live transit feed";
+      liveTimeLabel.textContent = `Unable to reach live transit feed (${err.message})`;
+      liveStatsLabel.textContent = "Tap ↻ Refresh or view ⏱ 24h History";
     }
   } finally {
     if (refreshBtn) {
@@ -522,7 +661,7 @@ function stopPlayback() {
     clearInterval(playTimer);
     playTimer = null;
   }
-  playBtn.textContent = "Play";
+  if (playBtn) playBtn.textContent = "Play";
 }
 
 async function fetchHistoryData() {
@@ -531,9 +670,7 @@ async function fetchHistoryData() {
   slider.disabled = true;
 
   try {
-    const res = await fetch(`/api/history?t=${Date.now()}`, { cache: "no-store" });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
+    const data = await fetchJsonWithTimeout(`/api/history?t=${Date.now()}`);
     if (!Array.isArray(data) || data.length === 0) {
       historyTimeLabel.textContent = "No 24h history recorded yet";
       return;
@@ -546,68 +683,75 @@ async function fetchHistoryData() {
     renderCurrentState();
   } catch (err) {
     console.error("History fetch failed:", err);
-    historyTimeLabel.textContent = "Failed to load historical data";
+    historyTimeLabel.textContent = `Failed to load historical data (${err.message})`;
   }
 }
 
-playBtn.addEventListener("click", () => {
-  if (playTimer) {
+if (playBtn) {
+  playBtn.addEventListener("click", () => {
+    if (playTimer) {
+      stopPlayback();
+      return;
+    }
+    if (historyData.length <= 1) return;
+
+    playBtn.textContent = "Pause";
+    playTimer = setInterval(() => {
+      currentHistoryIndex = (currentHistoryIndex + 1) % historyData.length;
+      slider.value = currentHistoryIndex;
+      renderCurrentState();
+    }, 1300);
+  });
+}
+
+if (slider) {
+  slider.addEventListener("input", (e) => {
     stopPlayback();
-    return;
-  }
-  if (historyData.length <= 1) return;
-
-  playBtn.textContent = "Pause";
-  playTimer = setInterval(() => {
-    currentHistoryIndex = (currentHistoryIndex + 1) % historyData.length;
-    slider.value = currentHistoryIndex;
+    currentHistoryIndex = Number(e.target.value);
     renderCurrentState();
-  }, 1300);
-});
-
-slider.addEventListener("input", (e) => {
-  stopPlayback();
-  currentHistoryIndex = Number(e.target.value);
-  renderCurrentState();
-});
+  });
+}
 
 /* --- Mode Swapping (Tabs) --- */
-tabLive.addEventListener("click", () => {
-  if (currentMode === "live") return;
-  currentMode = "live";
-  tabLive.classList.add("active");
-  tabHistory.classList.remove("active");
-  liveView.classList.add("active");
-  historyView.classList.remove("active");
+if (tabLive) {
+  tabLive.addEventListener("click", () => {
+    if (currentMode === "live") return;
+    currentMode = "live";
+    tabLive.classList.add("active");
+    tabHistory.classList.remove("active");
+    liveView.classList.add("active");
+    historyView.classList.remove("active");
 
-  stopPlayback();
-  startLivePolling();
-});
+    stopPlayback();
+    startLivePolling();
+  });
+}
 
-tabHistory.addEventListener("click", () => {
-  if (currentMode === "history") return;
-  currentMode = "history";
-  tabHistory.classList.add("active");
-  tabLive.classList.remove("active");
-  historyView.classList.add("active");
-  liveView.classList.remove("active");
+if (tabHistory) {
+  tabHistory.addEventListener("click", () => {
+    if (currentMode === "history") return;
+    currentMode = "history";
+    tabHistory.classList.add("active");
+    tabLive.classList.remove("active");
+    historyView.classList.add("active");
+    liveView.classList.remove("active");
 
-  stopLivePolling();
-  fetchHistoryData();
-});
+    stopLivePolling();
+    fetchHistoryData();
+  });
+}
 
-refreshBtn.addEventListener("click", fetchLiveTraffic);
+if (refreshBtn) {
+  refreshBtn.addEventListener("click", fetchLiveTraffic);
+}
 
 map.on("zoomend", () => {
   renderBusMarkers();
 });
 
-fullscreenBtn.addEventListener("click", () => {
-  map.fitBounds(EDMONTON_BOUNDS, {
-    padding: [20, 20],
-    animate: true
-  });
-});
+if (fullscreenBtn) {
+  fullscreenBtn.addEventListener("click", toggleFullView);
+}
 
 // Start in Live Mode
 startLivePolling();
