@@ -4,8 +4,8 @@
    Name: pkd
    Description: Edmonton Traffic Heatmap logic — fetches live traffic from
                 /api/live and 24-hour circular history from /api/history,
-                with zoom-adaptive screen clustering, weighted area hover
-                previews, mobile Full View toggle, and fetch timeouts.
+                with corridor-consensus rush-hour scoring, zoom-adaptive
+                clustering, hover previews, and mobile Full View toggle.
    ========================================================================== */
 
 const BUS_ZOOM_THRESHOLD = 14;
@@ -13,11 +13,17 @@ const LABEL_ZOOM_THRESHOLD = 15;
 const LIVE_POLL_MS = 60 * 1000;
 const FETCH_TIMEOUT_MS = 12 * 1000;
 const HOVER_RADIUS_PX = 26;
-const CLUSTER_RADIUS_PX = 18; // Screen-pixel radius for zoom-invariant heatmap clustering
+const CLUSTER_RADIUS_PX = 18;
 
-const WEIGHT_NORMAL = 0.12;
-const WEIGHT_SLOW = 0.60;
-const WEIGHT_HEAVY = 1.00;
+// ~400 m corridor neighbor box at Edmonton's latitude (53.55° N)
+const NEIGHBOR_LAT_DEG = 0.0036;
+const NEIGHBOR_LON_DEG = 0.0060;
+const DEFAULT_URBAN_NORMAL_KMH = 44.0;
+
+const WEIGHT_NORMAL = 0.15;   // Blue: Free-flowing (>= 30 km/h & on time)
+const WEIGHT_MODERATE = 0.38; // Green: Moderate urban pace (23–30 km/h) or minor delay
+const WEIGHT_SLOW = 0.68;     // Orange: Rush-hour corridor slowdown (< 23 km/h) or 2m+ late
+const WEIGHT_HEAVY = 1.00;    // Red: Crawl (< 14 km/h) or 4m+ late slow bottleneck
 
 // Southwest & Northeast corners of Edmonton metro area (Anthony Henday ring)
 const EDMONTON_BOUNDS = [
@@ -30,7 +36,7 @@ const EDMONTON_BOUNDS = [
   const style = document.createElement("style");
   style.textContent = `
     .leaflet-heatmap-layer {
-      filter: saturate(1.22) contrast(1.06);
+      filter: saturate(1.25) contrast(1.08);
     }
     .leaflet-tooltip.area-hover-tooltip {
       background: rgba(15, 23, 42, 0.94);
@@ -105,22 +111,20 @@ L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
   attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
 }).addTo(map);
 
-// maxZoom: 1 prevents Leaflet.heat from dividing weights by 2^(maxZoom - zoom) at overview zooms.
-// minOpacity: 0.05 prevents simpleheat from clamping 0.38 Blue points up into Green.
+// Evenly spaced color stops so each tier's radial core renders cleanly at overview zoom
 const heatLayer = typeof L.heatLayer === "function"
   ? L.heatLayer([], {
-      minOpacity: 0.05,
+      minOpacity: 0.04,
       maxZoom: 1,
       max: 1.0,
-      radius: 13,
-      blur: 9,
+      radius: 15,
+      blur: 10,
       gradient: {
-        0.10: "#3b82f6", // Soft blue outer halo
-        0.34: "#2563eb", // Royal Blue: Normal Flow (1–2 normal buses)
-        0.44: "#0284c7", // Ocean Blue: Light pair of normal buses
-        0.55: "#16a34a", // Emerald Green: Busy Corridor (3+ normal buses)
-        0.74: "#f97316", // Vivid Orange: Slow / Delayed
-        0.92: "#dc2626"  // Deep Red: Heavy Congestion
+        0.08: "#60a5fa", // Outer light blue edge
+        0.22: "#2563eb", // Blue: Normal Flow (cluster heat ~0.26–0.30)
+        0.42: "#16a34a", // Green: Moderate / Busy Corridor (cluster heat ~0.46–0.54)
+        0.62: "#f97316", // Orange: Slow / Peak Traffic (cluster heat ~0.68–0.80)
+        0.82: "#dc2626"  // Red: Heavy Congestion (cluster heat ~0.88–0.99)
       }
     }).addTo(map)
   : null;
@@ -139,6 +143,9 @@ let isFullView = false;
 let liveData = null;
 let historyData = [];
 let currentHistoryIndex = 0;
+
+// Cache computed corridor weights per snapshot vehicles array
+const snapshotWeightsCache = new WeakMap();
 
 const tabLive = document.getElementById("tabLive");
 const tabHistory = document.getElementById("tabHistory");
@@ -284,76 +291,123 @@ function handleNativeFullscreenChange() {
 document.addEventListener("fullscreenchange", handleNativeFullscreenChange);
 document.addEventListener("webkitfullscreenchange", handleNativeFullscreenChange);
 
-/* --- Unified Urban Signal-Tolerant Weighting (Live + Legacy 24h KV Slots) --- */
-function calculateUrbanWeight(speedKmh, normalSpeed, delaySec) {
-  const hasNormal = normalSpeed !== null && normalSpeed !== undefined;
+/* --- Corridor-Consensus Rush-Hour & Red-Light Scoring --- */
+function scoreCorridorVehicle(speedKmh, normalSpeed, delaySec, neighborAvgSpeed, neighborCount) {
+  const hasNormal = normalSpeed !== null && normalSpeed !== undefined && normalSpeed >= 15.0;
   const hasDelay = delaySec !== null && delaySec !== undefined;
-  const isFreewayCell = hasNormal && normalSpeed >= 65.0;
-  const isCalibrated = hasNormal && normalSpeed >= 15.0;
-  const ratio = isCalibrated ? speedKmh / normalSpeed : null;
+  const isFreeway = hasNormal && normalSpeed >= 65.0;
 
-  if (isFreewayCell) {
-    if (speedKmh < 30.0 || (ratio < 0.45 && (!hasDelay || delaySec >= 120))) {
-      return WEIGHT_HEAVY;
-    }
-    if (speedKmh < 50.0 || ratio < 0.70) {
-      return WEIGHT_SLOW;
-    }
+  const refNormal = hasNormal ? normalSpeed : DEFAULT_URBAN_NORMAL_KMH;
+  const rawRatio = speedKmh / refNormal;
+
+  // 1. Freeways (Henday, Whitemud, Yellowhead): no traffic signals
+  if (isFreeway) {
+    if (speedKmh < 35.0 || rawRatio < 0.48) return WEIGHT_HEAVY;
+    if (speedKmh < 55.0 || rawRatio < 0.75) return WEIGHT_SLOW;
     return WEIGHT_NORMAL;
   }
 
-  if (speedKmh >= 35.0) {
-    if (ratio !== null && ratio < 0.65 && hasDelay && delaySec >= 300) {
-      return WEIGHT_SLOW;
-    }
-    return WEIGHT_NORMAL;
-  }
+  // Blend own speed with nearby (~400 m) buses so isolated red-light stops smooth out
+  // while peak-hour corridor slowdowns reinforce each other even on padded timetables.
+  const corridorSpeed = neighborCount > 0
+    ? 0.60 * speedKmh + 0.40 * neighborAvgSpeed
+    : speedKmh;
+  const effRatio = corridorSpeed / refNormal;
 
-  if (hasDelay) {
-    if (delaySec < 180) {
-      if (speedKmh < 10.0 && hasNormal && normalSpeed >= 35.0) {
-        return WEIGHT_SLOW;
-      }
-      return WEIGHT_NORMAL;
-    }
-    if (
-      (delaySec >= 300 && (speedKmh < 18.0 || (ratio !== null && ratio < 0.40))) ||
-      (delaySec >= 180 && speedKmh < 12.0)
-    ) {
-      return WEIGHT_HEAVY;
-    }
-    if ((ratio !== null && ratio < 0.65) || (ratio === null && speedKmh < 25.0)) {
-      return WEIGHT_SLOW;
-    }
-    return WEIGHT_NORMAL;
-  }
-
-  if (speedKmh < 10.0 && (!hasNormal || normalSpeed >= 30.0)) {
+  // 2. Heavy Congestion (Red): severe crawl or major schedule delay at low speed
+  if (
+    (speedKmh < 13.0 && corridorSpeed < 20.0 && refNormal >= 32.0) ||
+    (corridorSpeed < 15.0 && effRatio < 0.38) ||
+    (hasDelay && delaySec >= 240 && (speedKmh < 22.0 || rawRatio < 0.50)) ||
+    (hasDelay && delaySec >= 150 && speedKmh < 14.0)
+  ) {
     return WEIGHT_HEAVY;
   }
-  if (speedKmh < 15.0 && (ratio === null || ratio < 0.45)) {
+
+  // 3. Slow / Peak-Hour Traffic (Orange):
+  //    a) Schedule-confirmed slowdown (2+ min late under 30 km/h, or 5+ min late under 38 km/h)
+  if (
+    hasDelay && (
+      (delaySec >= 120 && (speedKmh < 30.0 || rawRatio < 0.68)) ||
+      (delaySec >= 300 && (speedKmh < 38.0 || rawRatio < 0.80))
+    )
+  ) {
     return WEIGHT_SLOW;
   }
+
+  //    b) Corridor slowdown even when rush-hour timetable is padded ("on time"):
+  //       If isolated bus (no neighbors) is completely on time (< 90s late), require < 18.5 km/h
+  //       so a single bus decelerating through ~21 km/h for a signal stays Green instead of Orange.
+  const soloOnTime = neighborCount === 0 && hasDelay && delaySec < 90;
+  if (corridorSpeed < 23.0 && effRatio < 0.56) {
+    if (!soloOnTime || speedKmh < 18.5) {
+      return WEIGHT_SLOW;
+    }
+  }
+
+  // 4. Moderate / Busy Urban Flow (Green): 23–30 km/h signalized flow or minor schedule delay
+  if (
+    corridorSpeed < 30.0 ||
+    effRatio < 0.70 ||
+    (hasDelay && delaySec >= 120)
+  ) {
+    return WEIGHT_MODERATE;
+  }
+
+  // 5. Normal Free Flow (Blue)
   return WEIGHT_NORMAL;
 }
 
-function getVehicleWeight(v) {
-  if (Array.isArray(v) && typeof v[3] === "number" && v.length >= 7) {
-    return calculateUrbanWeight(v[3], v[6], v[7]);
+function getSnapshotWeights(vehicles) {
+  if (!Array.isArray(vehicles) || vehicles.length === 0) return [];
+  const cached = snapshotWeightsCache.get(vehicles);
+  if (cached) return cached;
+
+  const n = vehicles.length;
+  const weights = new Float32Array(n);
+
+  for (let i = 0; i < n; i++) {
+    const vi = vehicles[i];
+    const lat = vi[0];
+    const lon = vi[1];
+    const speed = typeof vi[3] === "number" ? vi[3] : 30.0;
+    const normalSpeed = vi.length >= 7 ? vi[6] : null;
+    const delaySec = vi.length >= 8 ? vi[7] : null;
+
+    let nSum = 0;
+    let nCount = 0;
+    for (let j = 0; j < n; j++) {
+      if (i === j) continue;
+      const vj = vehicles[j];
+      const dLat = Math.abs(vj[0] - lat);
+      if (dLat > NEIGHBOR_LAT_DEG) continue;
+      const dLon = Math.abs(vj[1] - lon);
+      if (dLon > NEIGHBOR_LON_DEG) continue;
+      if ((dLat / NEIGHBOR_LAT_DEG) ** 2 + (dLon / NEIGHBOR_LON_DEG) ** 2 <= 1.0) {
+        nSum += vj[3];
+        nCount++;
+      }
+    }
+
+    const neighborAvg = nCount > 0 ? nSum / nCount : speed;
+    weights[i] = scoreCorridorVehicle(speed, normalSpeed, delaySec, neighborAvg, nCount);
   }
-  const raw = v[2];
-  return raw <= 0.25 ? WEIGHT_NORMAL : raw;
+
+  snapshotWeightsCache.set(vehicles, weights);
+  return weights;
 }
 
 function congestionColor(weight) {
-  if (weight >= 0.85) return "#dc2626";
-  if (weight >= 0.50) return "#f97316";
-  return "#2563eb";
+  if (weight >= 0.85) return "#dc2626"; // Red
+  if (weight >= 0.55) return "#f97316"; // Orange
+  if (weight >= 0.30) return "#16a34a"; // Green
+  return "#2563eb";                     // Blue
 }
 
 function congestionStatus(weight) {
   if (weight >= 0.85) return "Heavy congestion";
-  if (weight >= 0.50) return "Slow / delayed";
+  if (weight >= 0.55) return "Slow / peak traffic";
+  if (weight >= 0.30) return "Moderate / busy flow";
   return "Normal flow";
 }
 
@@ -374,40 +428,62 @@ function getActiveVehicles() {
 }
 
 /* --- Zoom-Adaptive Screen-Space Heatmap Clustering --- */
-function scoreClusterHeat(count, sevSum, maxSev) {
-  const normalDensityHeat =
-    count === 1 ? 0.38 :
-    count === 2 ? 0.42 :
-    Math.min(0.58, 0.52 + (count - 3) * 0.02);
+function scoreClusterHeat(weightsDesc) {
+  const count = weightsDesc.length;
+  const top = weightsDesc[0];
 
-  if (maxSev <= 0) {
-    // Pure normal traffic: 1-2 buses = Blue (0.38-0.42), 3+ buses = capped Green (0.52-0.58)
-    return normalDensityHeat;
+  // 1. Pure free-flowing normal buses: 1-2 buses = Blue, 3+ buses = Green (Busy Corridor)
+  if (top < 0.30) {
+    if (count === 1) return 0.26;
+    if (count === 2) return 0.30;
+    return Math.min(0.52, 0.46 + (count - 3) * 0.02);
   }
 
-  const avgSev = sevSum / count;
-  const effectiveSev = 0.70 * avgSev + 0.30 * maxSev;
-  const congestionHeat = 0.42 + 0.56 * Math.pow(effectiveSev, 0.68);
-  return Math.min(0.99, Math.max(normalDensityHeat, congestionHeat));
+  // 2. Moderate urban flow (no Slow/Heavy buses in cluster): Green
+  if (top < 0.55) {
+    return Math.min(0.54, 0.47 + (count - 1) * 0.02);
+  }
+
+  // 3. Slow (0.68) or Heavy (1.00) congestion present
+  let congestedCount = 0;
+  for (let i = 0; i < count; i++) {
+    if (weightsDesc[i] >= 0.55) congestedCount++;
+  }
+
+  if (count === 1) {
+    return top >= 0.85 ? 0.98 : 0.78;
+  }
+
+  // Two or more congested buses confirm a real bottleneck along the corridor
+  if (congestedCount >= 2) {
+    const top2Avg = (weightsDesc[0] + weightsDesc[1]) / 2;
+    if (top2Avg >= 0.90) return 0.99;
+    if (top2Avg >= 0.80) return 0.90;
+    return 0.80;
+  }
+
+  // Single delayed/slow bus mixed with faster buses: gentle dilution at big hubs
+  const dilution = Math.min(0.18, (count - 1) * 0.045);
+  const base = top >= 0.85 ? 0.94 : 0.77;
+  return base - dilution;
 }
 
 function buildClusteredHeatPoints(vehicles) {
   if (!vehicles.length) return [];
 
+  const weights = getSnapshotWeights(vehicles);
   const zoom = map.getZoom();
   const radiusSq = CLUSTER_RADIUS_PX * CLUSTER_RADIUS_PX;
   const minSepSq = 14 * 14;
 
-  // Project vehicles to zoom-level world pixels and sort congested buses first so jams anchor clusters
   const items = new Array(vehicles.length);
   for (let i = 0; i < vehicles.length; i++) {
     const v = vehicles[i];
-    const weight = getVehicleWeight(v);
-    const sev = weight >= 0.85 ? 1.0 : weight >= 0.50 ? 0.6 : 0.0;
     const pt = map.project([v[0], v[1]], zoom);
-    items[i] = { lat: v[0], lon: v[1], px: pt.x, py: pt.y, sev };
+    items[i] = { lat: v[0], lon: v[1], px: pt.x, py: pt.y, w: weights[i] };
   }
-  items.sort((a, b) => b.sev - a.sev);
+  // Anchor clusters on the most congested buses first
+  items.sort((a, b) => b.w - a.w);
 
   const clusters = [];
   for (let i = 0; i < items.length; i++) {
@@ -428,31 +504,27 @@ function buildClusteredHeatPoints(vehicles) {
 
     if (bestIdx >= 0) {
       const c = clusters[bestIdx];
-      c.count++;
+      c.weights.push(it.w);
       c.latSum += it.lat;
       c.lonSum += it.lon;
       c.pxSum += it.px;
       c.pySum += it.py;
-      c.px = c.pxSum / c.count;
-      c.py = c.pySum / c.count;
-      c.sevSum += it.sev;
-      if (it.sev > c.maxSev) c.maxSev = it.sev;
+      c.px = c.pxSum / c.weights.length;
+      c.py = c.pySum / c.weights.length;
     } else {
       clusters.push({
-        count: 1,
+        weights: [it.w],
         latSum: it.lat,
         lonSum: it.lon,
         pxSum: it.px,
         pySum: it.py,
         px: it.px,
-        py: it.py,
-        sevSum: it.sev,
-        maxSev: it.sev
+        py: it.py
       });
     }
   }
 
-  // Secondary pass: merge any centroids that drifted closer than 14px so Leaflet.heat never double-sums
+  // Merge centroids closer than 14px so adjacent clusters blend smoothly without over-stacking
   for (let i = 0; i < clusters.length; i++) {
     const a = clusters[i];
     if (!a) continue;
@@ -462,15 +534,13 @@ function buildClusteredHeatPoints(vehicles) {
       const dx = a.px - b.px;
       const dy = a.py - b.py;
       if (dx * dx + dy * dy < minSepSq) {
-        a.count += b.count;
+        for (let k = 0; k < b.weights.length; k++) a.weights.push(b.weights[k]);
         a.latSum += b.latSum;
         a.lonSum += b.lonSum;
         a.pxSum += b.pxSum;
         a.pySum += b.pySum;
-        a.px = a.pxSum / a.count;
-        a.py = a.pySum / a.count;
-        a.sevSum += b.sevSum;
-        if (b.maxSev > a.maxSev) a.maxSev = b.maxSev;
+        a.px = a.pxSum / a.weights.length;
+        a.py = a.pySum / a.weights.length;
         clusters[j] = null;
       }
     }
@@ -480,10 +550,12 @@ function buildClusteredHeatPoints(vehicles) {
   for (let i = 0; i < clusters.length; i++) {
     const c = clusters[i];
     if (!c) continue;
+    c.weights.sort((x, y) => y - x);
+    const count = c.weights.length;
     points.push([
-      c.latSum / c.count,
-      c.lonSum / c.count,
-      scoreClusterHeat(c.count, c.sevSum, c.maxSev)
+      c.latSum / count,
+      c.lonSum / count,
+      scoreClusterHeat(c.weights)
     ]);
   }
   return points;
@@ -520,6 +592,7 @@ function hideAreaTooltip() {
 function computeNearbySummary(latlng, containerPoint) {
   const vehicles = getActiveVehicles();
   if (!vehicles.length) return null;
+  const weights = getSnapshotWeights(vehicles);
 
   const edgeLatLng = map.containerPointToLatLng([
     containerPoint.x + HOVER_RADIUS_PX,
@@ -532,7 +605,7 @@ function computeNearbySummary(latlng, containerPoint) {
   const maxDistSq = HOVER_RADIUS_PX * HOVER_RADIUS_PX;
 
   let count = 0;
-  let delayedCount = 0;
+  let slowOrHeavyCount = 0;
   let wSum = 0;
   let weightedIntensitySum = 0;
   let weightedSpeedSum = 0;
@@ -557,13 +630,13 @@ function computeNearbySummary(latlng, containerPoint) {
 
     const dist = Math.sqrt(distSq);
     const proxWeight = Math.max(0.15, 1 - dist / HOVER_RADIUS_PX);
-    const busWeight = getVehicleWeight(v);
+    const busWeight = weights[i];
     const speed = v[3];
     const normalSpeed = v[6];
     const delaySec = v[7];
 
     count++;
-    if (busWeight >= 0.50) delayedCount++;
+    if (busWeight >= 0.55) slowOrHeavyCount++;
 
     wSum += proxWeight;
     weightedIntensitySum += proxWeight * busWeight;
@@ -590,20 +663,22 @@ function computeNearbySummary(latlng, containerPoint) {
 
   let statusLabel = "Normal flow";
   let badgeColor = "#2563eb";
-  if (avgWeight >= 0.78) {
+  if (avgWeight >= 0.80) {
     statusLabel = "Heavy congestion";
     badgeColor = "#dc2626";
-  } else if (avgWeight >= 0.36) {
-    statusLabel = "Slow / delayed";
+  } else if (avgWeight >= 0.50 || slowOrHeavyCount >= 2) {
+    statusLabel = "Slow / peak traffic";
     badgeColor = "#f97316";
-  } else if (count >= 3) {
-    statusLabel = "Busy corridor (Normal flow)";
+  } else if (avgWeight >= 0.28 || count >= 3) {
+    statusLabel = count >= 3 && avgWeight < 0.28
+      ? "Busy corridor (Normal flow)"
+      : "Moderate / busy flow";
     badgeColor = "#16a34a";
   }
 
   return {
     count,
-    delayedCount,
+    slowOrHeavyCount,
     avgWeight,
     avgSpeed,
     avgNormal,
@@ -636,8 +711,8 @@ function updateAreaHover(e) {
     ? formatDelay(summary.avgDelaySec)
     : "Schedule N/A";
   const busNoun = summary.count === 1 ? "1 bus" : `${summary.count} buses`;
-  const delayedNote = summary.delayedCount > 0
-    ? ` (${summary.delayedCount} delayed)`
+  const slowNote = summary.slowOrHeavyCount > 0
+    ? ` (${summary.slowOrHeavyCount} slow/delayed)`
     : "";
 
   const html =
@@ -650,7 +725,7 @@ function updateAreaHover(e) {
       `Avg speed: <strong>${Math.round(summary.avgSpeed)} km/h</strong>${normalPart}<br>` +
       `Avg schedule: <strong>${delayPart}</strong>` +
     `</div>` +
-    `<div class="area-tip-hint">${busNoun} nearby${delayedNote} • Click to zoom in</div>`;
+    `<div class="area-tip-hint">${busNoun} nearby${slowNote} • Click to zoom in</div>`;
 
   areaTooltip.setLatLng(e.latlng).setContent(html);
   if (!isAreaTooltipOpen) {
@@ -727,10 +802,11 @@ function renderBusMarkers() {
       : "Showing individual buses. Hover or click any dot for details.";
   }
   const showPermanentLabels = zoom >= LABEL_ZOOM_THRESHOLD;
+  const weights = getSnapshotWeights(vehicles);
 
-  vehicles.forEach((v) => {
-    const [lat, lon, , speed, route, busId, normalSpeed = null, delaySec = null] = v;
-    const weight = getVehicleWeight(v);
+  for (let i = 0; i < vehicles.length; i++) {
+    const [lat, lon, , speed, route, busId, normalSpeed = null, delaySec = null] = vehicles[i];
+    const weight = weights[i];
     const marker = L.circleMarker([lat, lon], {
       radius: zoom >= 15 ? 7 : 5,
       fillColor: congestionColor(weight),
@@ -740,7 +816,7 @@ function renderBusMarkers() {
       fillOpacity: 0.92
     });
 
-    const normalText = normalSpeed !== null ? `~${normalSpeed} km/h` : "uncalibrated";
+    const normalText = normalSpeed !== null ? `~${normalSpeed} km/h` : "~44 km/h default";
     const delayText = formatDelay(delaySec);
 
     if (showPermanentLabels) {
@@ -769,7 +845,7 @@ function renderBusMarkers() {
     );
 
     marker.addTo(busLayer);
-  });
+  }
 }
 
 function renderCurrentState() {
